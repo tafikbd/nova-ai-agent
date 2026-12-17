@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -169,6 +170,79 @@ async def test_groq_native_tool_call_request(credentials, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_requests_without_tools_explicitly_disable_tool_choice(credentials, monkeypatch):
+    observed = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed.append(json)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Text only."}}]})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    assert await providers.complete("groq", "key", "model", "", "system", "prompt") == ("Text only.", 0, 0)
+    assert observed[0]["tool_choice"] == "none"
+    assert "tools" not in observed[0]
+
+    await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", [])
+    assert observed[1]["tool_choice"] == "none"
+    assert "tools" not in observed[1]
+
+
+@pytest.mark.asyncio
+async def test_disabled_tool_request_rejects_tool_call_history(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "commentary", "arguments": "{}"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    with pytest.raises(providers.ProviderError, match="when no tools were included"):
+        await providers.complete("groq", "key", "model", "", "system", "prompt")
+
+    class RejectClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            pytest.fail("Invalid tool-call history must be rejected before making a provider request")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: RejectClient())
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "fn", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "{}"},
+    ]
+    with pytest.raises(providers.ProviderError, match="unsupported tool call"):
+        await providers.complete("groq", "key", "model", "", "system", "prompt", messages=messages)
+
+
+@pytest.mark.asyncio
 async def test_native_tool_call_rejects_malformed_arguments(credentials, monkeypatch):
     class FakeClient:
         async def __aenter__(self):
@@ -326,17 +400,23 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
         task_id, project_id = task.id, project.id
 
     monkeypatch.setattr(agent, "SessionLocal", test_db)
+    specialist_requests = []
 
     async def fake_complete(kind, api_key, model, base_url, system, prompt):
         if "You are NOVA," in system:
             response = {
                 "plan": [
                     {"title": "Save project information", "tool": "project.save_note", "arguments": {"title": "Scope", "content": "Initial project context"}, "reason": "Keep context"},
+                    {"title": "Research the result", "agent": "research", "tool": None, "arguments": {}, "reason": "Verify context"},
                     {"title": "Document the result", "agent": "documentation", "tool": None, "arguments": {}, "reason": "Summarize evidence"},
                 ]
             }
         elif "Documentation Agent" in system:
+            specialist_requests.append((system, prompt))
             response = "The note was saved; document this verified result."
+        elif "Research Agent" in system:
+            specialist_requests.append((system, prompt))
+            response = "Research confirmed the saved note."
         else:
             response = "Verified: the project note was saved and documentation analysis completed."
         return json.dumps(response) if isinstance(response, dict) else response, 3, 2
@@ -353,12 +433,14 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
         saved = await db.get(Task, task_id)
         assert saved.status == "completed"
         assert "Verified" in saved.result
-        assert saved.input_tokens == 9
+        assert saved.input_tokens == 12
         notes = list((await db.scalars(__import__("sqlalchemy").select(ProjectNote).where(ProjectNote.project_id == project_id))).all())
         events = list((await db.scalars(__import__("sqlalchemy").select(main.TaskEvent).where(main.TaskEvent.task_id == task_id))).all())
         assert len(notes) == 1
         assert any(event.kind == "tool_result" for event in events)
-        assert any(event.kind == "agent_result" for event in events)
+        assert len([event for event in events if event.kind == "agent_result"]) == 2
+        assert specialist_requests[0][0].startswith("You are NOVA's Research Agent.")
+        assert specialist_requests[1][0].startswith("You are NOVA's Documentation Agent.")
 
 
 @pytest.mark.asyncio
@@ -431,10 +513,12 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
             "user",
         ]
         assert observed["planner_messages"][1]["content"] == "Earlier user request"
-        assistant_call = next(message for message in observed["summary_messages"] if message["role"] == "assistant")
-        tool_result = next(message for message in observed["summary_messages"] if message["role"] == "tool")
-        assert assistant_call["tool_calls"][0]["id"] == tool_result["tool_call_id"] == "call_1"
-        assert json.loads(tool_result["content"])["saved"] is True
+        summary_evidence = json.loads(observed["summary_messages"][1]["content"])
+        trace = summary_evidence["tool_execution_trace"][0]
+        assert trace["tool_call_id"] == "call_1"
+        assert trace["name"] == "nova_tool_0"
+        assert trace["arguments"] == {"title": "Scope", "content": "Saved through native calling"}
+        assert trace["result"]["title"] == "Scope" and trace["result"]["saved"] is True
 
 
 @pytest.mark.asyncio
@@ -500,6 +584,180 @@ async def test_groq_tool_validation_error_uses_validated_json_planner(credential
         assert saved.status == "completed"
         assert note and note.content == "Validated JSON plan"
         assert any(event.kind == "provider_fallback" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_groq_tool_choice_none_failure_is_reported_not_skipped(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="available-model",
+            base_url="",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add(provider)
+        await db.commit()
+        task = Task(instruction="Document a change", provider_id=provider.id)
+        db.add(task)
+        await db.commit()
+        task_id = task.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+    observed = []
+    json_module = json
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed.append(json)
+            if json.get("tools"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json_module.dumps(
+                                        {
+                                            "plan": [
+                                                {
+                                                    "title": "Document the change",
+                                                    "agent": "documentation",
+                                                    "tool": None,
+                                                    "arguments": {},
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Tool choice is none, but model called a tool api_key=provider-secret"
+                    }
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    await agent.execute_task(task_id)
+
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        events = list(
+            (
+                await db.scalars(
+                    __import__("sqlalchemy").select(main.TaskEvent).where(main.TaskEvent.task_id == task_id)
+                )
+            ).all()
+        )
+        assert task.status == "failed"
+        assert "Groq rejected the request (HTTP 400)" in task.error
+        assert "Tool choice is none, but model called a tool" in task.error
+        assert "provider-secret" not in task.error
+        assert any(event.kind == "error" for event in events)
+        assert not any(event.kind == "agent_result" for event in events)
+
+    assert len(observed) == 2
+    assert observed[0]["tool_choice"] == "auto" and "tools" in observed[0]
+    assert observed[1]["tool_choice"] == "none" and "tools" not in observed[1]
+
+
+@pytest.mark.asyncio
+async def test_ai_workspace_task_uses_isolated_planner_and_agent_tool_config(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        project = Project(name="Workspace project")
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="available-model",
+            base_url="",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add_all([project, provider])
+        await db.commit()
+        project_id, provider_id = project.id, provider.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+    tasks = []
+
+    def run_task(task_id):
+        tasks.append(asyncio.create_task(agent.execute_task(task_id)))
+
+    monkeypatch.setattr(main, "start_task", run_task)
+    requests = []
+    plan = {
+        "plan": [
+            {
+                "title": "Save workspace note",
+                "tool": "project.save_note",
+                "arguments": {"title": "Workspace", "content": "Tool output recorded."},
+            },
+            {"title": "Document the result", "agent": "documentation", "tool": None, "arguments": {}},
+        ]
+    }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            requests.append(json)
+            if json.get("tools"):
+                return httpx.Response(200, json={"choices": [{"message": {"content": json_module.dumps(plan)}}]})
+            if "Documentation Agent" in json["messages"][0]["content"]:
+                text = "Documentation agent confirmed the note."
+            else:
+                text = "Workspace task completed using recorded evidence."
+            return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    json_module = json
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    transport = httpx.ASGITransport(app=main.app)
+    async with real_async_client(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/tasks",
+            headers={"Authorization": "Bearer test-token"},
+            json={
+                "instruction": "Save and document a workspace note",
+                "project_id": project_id,
+                "provider_id": provider_id,
+            },
+        )
+        assert response.status_code == 202
+        task_id = response.json()["id"]
+        await tasks[0]
+        result = await client.get(
+            f"/api/tasks/{task_id}",
+            headers={"Authorization": "Bearer test-token"},
+        )
+
+    assert result.status_code == 200
+    assert result.json()["status"] == "completed"
+    assert "Workspace task completed" in result.json()["result"]
+    assert len(requests) == 3
+    assert requests[0]["tool_choice"] == "auto" and "tools" in requests[0]
+    assert requests[1]["tool_choice"] == "none" and "tools" not in requests[1]
+    assert requests[2]["tool_choice"] == "none" and "tools" not in requests[2]
+    async with test_db() as db:
+        note = await db.scalar(
+            __import__("sqlalchemy").select(ProjectNote).where(ProjectNote.project_id == project_id)
+        )
+        assert note and note.content == "Tool output recorded."
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,8 @@ import re
 
 import httpx
 
+from .security import redact_secrets
+
 
 class ProviderError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None):
@@ -100,14 +102,16 @@ async def _complete(
                     {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ]
-                _validate_messages(request_messages)
+                submitted_tools = tools or []
+                _validate_messages(request_messages, submitted_tools)
                 payload = {
                     "model": model,
                     "messages": request_messages,
                     "temperature": 0.2,
+                    "tool_choice": "auto" if submitted_tools else "none",
                 }
-                if tools is not None:
-                    payload.update({"tools": tools, "tool_choice": "auto"})
+                if submitted_tools:
+                    payload["tools"] = submitted_tools
                 response = await client.post(
                     f"{root}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -184,9 +188,11 @@ def _validate_tool_definitions(tools: list[dict]) -> None:
         raise ProviderError("Tool definitions contain duplicate function names")
 
 
-def _validate_messages(messages: list[dict]) -> None:
+def _validate_messages(messages: list[dict], tools: list[dict]) -> None:
     if not isinstance(messages, list) or not messages:
         raise ProviderError("Provider messages must be a non-empty list")
+    allowed_names = {tool["function"]["name"] for tool in tools}
+    pending_calls: set[str] = set()
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in {"system", "user", "assistant", "tool"}:
             raise ProviderError("Provider messages contain an unsupported message role")
@@ -197,6 +203,10 @@ def _validate_messages(messages: list[dict]) -> None:
                 or not isinstance(message.get("content"), str)
             ):
                 raise ProviderError("Tool result messages require a tool_call_id")
+            call_id = message["tool_call_id"]
+            if call_id not in pending_calls:
+                raise ProviderError("Tool result message does not match an earlier assistant tool call")
+            pending_calls.remove(call_id)
         elif not isinstance(message.get("content"), (str, type(None))):
             raise ProviderError("Provider message content must be text or null")
         if message["role"] == "assistant" and "tool_calls" in message:
@@ -215,6 +225,15 @@ def _validate_messages(messages: list[dict]) -> None:
                     or not isinstance(function.get("arguments"), str)
                 ):
                     raise ProviderError("Assistant tool_calls contain an invalid function call")
+                if function["name"] not in allowed_names:
+                    raise ProviderError(
+                        f"Assistant history contains unsupported tool call {function['name']!r}"
+                    )
+                if call["id"] in pending_calls:
+                    raise ProviderError("Assistant history contains duplicate tool call IDs")
+                pending_calls.add(call["id"])
+    if pending_calls:
+        raise ProviderError("Assistant tool calls must have matching tool result messages")
 
 
 def _tool_calls(message: dict, tools: list[dict] | None) -> list[dict]:
@@ -271,7 +290,7 @@ def _provider_json(response: httpx.Response, name: str) -> dict:
         }
         summary = status_messages.get(response.status_code, f"{name} request failed (HTTP {response.status_code})")
         if response.status_code == 400 or response.status_code >= 500:
-            summary = f"{summary}: {detail}"
+            summary = f"{summary}: {redact_secrets(detail)[:400]}"
         raise ProviderError(summary, status_code=response.status_code)
     try:
         return response.json()
