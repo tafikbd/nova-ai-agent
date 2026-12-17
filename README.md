@@ -4,7 +4,7 @@ NOVA is an independently implemented AI development workspace: a FastAPI service
 
 ## Status and boundaries
 
-The application has real database-backed projects, conversations, tasks, logs, provider configuration, skills, plugin validation/installation, MCP HTTP tool discovery and approval-gated calls, GitHub OAuth/API integration, and usage reporting. An AI provider and external credentials must be configured by the operator. GitHub mutations are staged as proposals and require a separate confirmation request. Plugin packages are metadata/instructions only: NOVA never executes plugin scripts or hooks. MCP support implements Streamable HTTP JSON-RPC (`initialize`, `tools/list`, `tools/call`), not MCP stdio transport. A single shared `NOVA_API_TOKEN` currently protects API access; this is a single-operator deployment, not a multi-user identity system.
+The application has real database-backed projects, conversations, tasks, logs, provider configuration, skills, plugin validation/installation, MCP HTTP tool discovery and approval-gated calls, GitHub OAuth/API integration, and usage reporting. An AI provider and external credentials must be configured by the operator. Groq, OpenAI, and OpenAI-compatible providers use native function calling for agent tools; other providers retain NOVA's validated JSON-plan flow. Both routes use the same tool allowlist and approval gates. GitHub mutations are staged as proposals and require a separate confirmation request. Plugin packages are metadata/instructions only: NOVA never executes plugin scripts or hooks. MCP support implements Streamable HTTP JSON-RPC (`initialize`, `tools/list`, `tools/call`), not MCP stdio transport. A single shared `NOVA_API_TOKEN` currently protects API access; this is a single-operator deployment, not a multi-user identity system.
 
 ## Local setup
 
@@ -55,7 +55,7 @@ Never commit `.env`, provider keys, GitHub OAuth secrets, or MCP bearer tokens. 
 
 - `backend/nova/main.py`: REST API, authentication boundary, background task lifecycle, GitHub approval flow, and MCP routes.
 - `backend/nova/agent.py`: planner/executor, explicit tool registry, task logs, cancellation, verification summary.
-- `backend/nova/providers.py`: OpenAI, Anthropic, Gemini, and OpenAI-compatible chat adapters.
+- `backend/nova/providers.py`: OpenAI, Groq, Anthropic, Gemini, and OpenAI-compatible chat adapters, including native OpenAI-format tool calls.
 - `backend/nova/models.py` and `backend/nova/migrations/`: SQLAlchemy models and versioned schema upgrades run at startup.
 - `backend/nova/plugins.py` and `plugins/`: Codex-style plugin manifest validation and `SKILL.md` discovery.
 - `skills/`: initial development, debugging, research, testing, docs, and deployment skills.
@@ -83,7 +83,7 @@ Register HTTPS Streamable HTTP servers from MCP settings, discover schemas, enab
 
 ## Deployment
 
-**Render API:** create a Python web service from this repository. Build command: `pip install -r requirements.txt`. Start command: `uvicorn nova.main:app --app-dir backend --host 0.0.0.0 --port $PORT`. Configure all secrets above, use a managed PostgreSQL URL, set exact frontend CORS origin(s), and configure provider/GitHub credentials. Health check path: `/api/health`. Persistent SQLite is not recommended on ephemeral hosts.
+**Render API:** create a Python web service from this repository using the included `render.yaml` blueprint. It configures the managed PostgreSQL database, public health check, and non-secret task/MCP defaults; set the generated API token, encryption key, exact frontend CORS origin(s), and optional GitHub OAuth values in Render. Add provider credentials through Model Settings after deployment. Health check path: `/api/health`. Persistent SQLite is not recommended on ephemeral hosts. GitHub Actions runs the test suite and Python compilation on pushes and pull requests.
 
 **GitHub Pages frontend:** publish `web/` as the Pages artifact (or set Pages to the `/web` directory through a workflow), open the NOVA login screen, and set API base URL to the Render service origin. Update the Render `CORS_ORIGINS` to the exact Pages origin and `FRONTEND_URL` to that same origin. GitHub Pages is static; all API/provider credentials remain server-side.
 
@@ -95,4 +95,4 @@ On Android, use the same hosted web URL in Chrome; the responsive workspace supp
 pytest -q
 ```
 
-Tests use mock providers and isolated SQLite databases. Live model, GitHub OAuth/write, and remote MCP checks require operator credentials and are not represented as passed by the test suite.
+Tests use mock providers and isolated SQLite databases, including Groq-compatible request formatting and native tool-call routing. Live model, GitHub OAuth/write, and remote MCP checks require operator credentials and are not represented as passed by the test suite.

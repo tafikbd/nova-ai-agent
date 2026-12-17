@@ -27,6 +27,12 @@ services:
         sync: false
       - key: GITHUB_REDIRECT_URI
         sync: false
+      - key: NOVA_ALLOW_PRIVATE_MCP
+        value: "false"
+      - key: TASK_TIMEOUT_SECONDS
+        value: "300"
+      - key: TASK_MAX_RETRIES
+        value: "2"
 databases:
   - name: nova-ai-agent-db
     plan: basic-256mb

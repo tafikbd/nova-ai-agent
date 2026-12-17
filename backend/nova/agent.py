@@ -13,7 +13,7 @@ from .github_api import request as github_request
 from .mcp_client import validate_tool_arguments
 from .models import Approval, Conversation, ConversationMessage, GitHubConnection, MCPServer, PluginRecord, Project, ProjectNote, ProviderConfig, Task, TaskEvent
 from .plugins import discover_skills
-from .providers import ProviderError, complete
+from .providers import OPENAI_COMPATIBLE_KINDS, ProviderError, complete, complete_with_tools
 from .roles import SPECIALISTS
 from .security import decrypt_secret, redact_secrets
 
@@ -46,7 +46,13 @@ def _json_object(text: str) -> dict:
     return value
 
 
-async def _invoke(db, provider: ProviderConfig, system: str, prompt: str) -> tuple[str, int, int, str]:
+async def _invoke_internal(
+    db,
+    provider: ProviderConfig,
+    system: str,
+    prompt: str,
+    tools: list[dict] | None = None,
+) -> tuple[str, int, int, str, list[dict]]:
     candidates = [provider]
     fallback = await db.scalar(
         select(ProviderConfig).where(
@@ -62,7 +68,7 @@ async def _invoke(db, provider: ProviderConfig, system: str, prompt: str) -> tup
         attempts = max(0, min(get_settings().task_max_retries, 4)) + 1
         for attempt in range(attempts):
             try:
-                text, input_tokens, output_tokens = await complete(
+                args = (
                     candidate.kind,
                     decrypt_secret(candidate.encrypted_api_key),
                     candidate.model,
@@ -70,7 +76,12 @@ async def _invoke(db, provider: ProviderConfig, system: str, prompt: str) -> tup
                     system,
                     prompt,
                 )
-                return text, input_tokens, output_tokens, candidate.id
+                if tools is not None and candidate.kind in OPENAI_COMPATIBLE_KINDS:
+                    text, input_tokens, output_tokens, tool_calls = await complete_with_tools(*args, tools)
+                else:
+                    text, input_tokens, output_tokens = await complete(*args)
+                    tool_calls = []
+                return text, input_tokens, output_tokens, candidate.id, tool_calls
             except ProviderError as exc:
                 last_error = exc
                 retryable = "timed out" in str(exc).lower() or "could not connect" in str(exc).lower() or "HTTP 429" in str(exc) or any(
@@ -82,6 +93,56 @@ async def _invoke(db, provider: ProviderConfig, system: str, prompt: str) -> tup
             except ValueError as exc:
                 raise ProviderError(str(exc)) from exc
     raise last_error or ProviderError("No provider could process the request")
+
+
+async def _invoke(db, provider: ProviderConfig, system: str, prompt: str) -> tuple[str, int, int, str]:
+    result = await _invoke_internal(db, provider, system, prompt)
+    return result[:4]
+
+
+async def _invoke_with_tools(
+    db,
+    provider: ProviderConfig,
+    system: str,
+    prompt: str,
+    tools: list[dict],
+) -> tuple[str, int, int, str, list[dict]]:
+    return await _invoke_internal(db, provider, system, prompt, tools)
+
+
+def _native_tool_arguments_schema(tool: dict) -> dict:
+    properties, required = {}, []
+    for key, value in tool["input"].items():
+        if key == "requires_user_approval":
+            continue
+        if key in {"server_id", "tool_name"} and isinstance(value, str):
+            schema = {"type": "string", "enum": [value]}
+        elif isinstance(value, dict):
+            schema = value
+        else:
+            schema = {"type": "string"}
+        properties[key] = schema
+        if value != "optional string":
+            required.append(key)
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+def _native_tool_definitions(available_tools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
+    definitions, tool_map = [], {}
+    for index, tool in enumerate(available_tools):
+        function_name = f"nova_tool_{index}"
+        definitions.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "description": tool["description"],
+                    "parameters": _native_tool_arguments_schema(tool),
+                },
+            }
+        )
+        tool_map[function_name] = tool
+    return definitions, tool_map
 
 
 async def _track_usage(db, task: Task, provider_id: str, input_tokens: int, output_tokens: int) -> None:
@@ -349,7 +410,8 @@ async def execute_task(task_id: str) -> None:
                 ],
             }
             system = (
-                "You are NOVA, an autonomous development agent. Produce a concise execution plan and use only the listed tools. "
+                "You are NOVA, an autonomous development agent. Use native function calls for registered-tool steps when available; "
+                "never represent a tool invocation as a JSON-plan step. Produce a concise execution plan and use only the listed tools. "
                 "Return strict JSON: {\"plan\":[{\"title\":\"...\",\"agent\":\"research|coding|debugging|testing|documentation|deployment\","
                 "\"tool\":\"registered.name or null\",\"arguments\":{},\"reason\":\"...\"}]}. "
                 "Use null tool for an analysis step assigned to a specialist. "
@@ -361,10 +423,35 @@ async def execute_task(task_id: str) -> None:
             context["agent_roles"] = {
                 key: {"name": value["name"], "description": value["description"]} for key, value in SPECIALISTS.items()
             }
-            plan_text, prompt_tokens, completion_tokens, used_provider = await _invoke(db, provider, system, json.dumps(context, ensure_ascii=False))
+            native_tools, native_tool_map = _native_tool_definitions(available_tools)
+            plan_text, prompt_tokens, completion_tokens, used_provider, native_calls = await _invoke_with_tools(
+                db,
+                provider,
+                system,
+                json.dumps(context, ensure_ascii=False),
+                native_tools,
+            )
             await _track_usage(db, task, used_provider, prompt_tokens, completion_tokens)
-            plan_obj = _json_object(plan_text)
-            plan = plan_obj.get("plan")
+            if native_calls:
+                plan = []
+                for call in native_calls:
+                    tool = native_tool_map.get(call["name"])
+                    if tool is None:
+                        raise ValueError(f"Provider requested an unregistered native tool: {call['name']}")
+                    arguments = call["arguments"]
+                    validate_tool_arguments(_native_tool_arguments_schema(tool), arguments)
+                    plan.append(
+                        {
+                            "title": f"Run {tool['name']}",
+                            "agent": "coding",
+                            "tool": tool["name"],
+                            "arguments": arguments,
+                            "reason": "Requested through native provider tool calling",
+                        }
+                    )
+            else:
+                plan_obj = _json_object(plan_text)
+                plan = plan_obj.get("plan")
             if not isinstance(plan, list) or not plan or len(plan) > 8:
                 raise ValueError("Planner must return between one and eight plan steps")
             task.plan = plan
