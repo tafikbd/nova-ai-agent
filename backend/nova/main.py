@@ -109,7 +109,7 @@ class TaskInput(BaseModel):
 
 class ProviderInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    kind: str = Field(pattern="^(openai|anthropic|gemini|openai-compatible)$")
+    kind: str = Field(pattern="^(openai|groq|anthropic|gemini|openai-compatible)$")
     model: str = Field(min_length=1, max_length=160)
     api_key: str = Field(min_length=1, max_length=1000)
     base_url: str = Field(default="", max_length=500)

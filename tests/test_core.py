@@ -103,6 +103,7 @@ def test_secret_encryption_and_plugin_validation(credentials):
     ("kind", "model", "response_body"),
     [
         ("openai", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
+        ("groq", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
         ("anthropic", "test-model", {"content": [{"text": "OK"}], "usage": {"input_tokens": 2, "output_tokens": 1}}),
         ("gemini", "test-model", {"candidates": [{"content": {"parts": [{"text": "OK"}]}}], "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}}),
         ("openai-compatible", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
@@ -122,6 +123,69 @@ async def test_provider_adapters(credentials, monkeypatch, kind, model, response
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
     result = await providers.complete(kind, "key", model, "", "system", "prompt")
     assert result == ("OK", 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_groq_native_tool_call_request(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed.update(url=url, headers=headers, payload=json)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "function": {"name": "nova_tool_0", "arguments": '{"query":"NOVA"}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [{"type": "function", "function": {"name": "nova_tool_0", "parameters": {"type": "object"}}}]
+    response = await providers.complete_with_tools("groq", "secret", "llama-test", "", "system", "prompt", tools)
+    assert response == ("", 7, 3, [{"id": "call_1", "name": "nova_tool_0", "arguments": {"query": "NOVA"}}])
+    assert observed["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    assert observed["headers"]["Authorization"] == "Bearer secret"
+    assert observed["payload"]["tools"] == tools
+    assert observed["payload"]["tool_choice"] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_native_tool_call_rejects_malformed_arguments(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"tool_calls": [{"function": {"name": "bad", "arguments": "[]"}}]}}]},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    with pytest.raises(providers.ProviderError, match="invalid native tool-call arguments"):
+        await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", [])
 
 
 @pytest.mark.asyncio
@@ -159,6 +223,12 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
         return json.dumps(response) if isinstance(response, dict) else response, 3, 2
 
     monkeypatch.setattr(agent, "complete", fake_complete)
+
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools):
+        response, input_tokens, output_tokens = await fake_complete(kind, api_key, model, base_url, system, prompt)
+        return response, input_tokens, output_tokens, []
+
+    monkeypatch.setattr(agent, "complete_with_tools", fake_complete_with_tools)
     await agent.execute_task(task_id)
     async with test_db() as db:
         saved = await db.get(Task, task_id)
@@ -170,6 +240,55 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
         assert len(notes) == 1
         assert any(event.kind == "tool_result" for event in events)
         assert any(event.kind == "agent_result" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_agent_routes_native_tool_calls_through_allowlist(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        project = Project(name="Native tool project")
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="llama-test",
+            base_url="",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add_all([project, provider])
+        await db.commit()
+        task = Task(project_id=project.id, instruction="Save project context", provider_id=provider.id)
+        db.add(task)
+        await db.commit()
+        task_id, project_id = task.id, project.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+    observed = {}
+
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools):
+        assert kind == "groq"
+        observed["tools"] = tools
+        return "", 4, 2, [
+            {
+                "id": "call_1",
+                "name": tools[0]["function"]["name"],
+                "arguments": {"title": "Scope", "content": "Saved through native calling"},
+            }
+        ]
+
+    async def fake_complete(kind, api_key, model, base_url, system, prompt):
+        return "The project note was saved successfully.", 3, 1
+
+    monkeypatch.setattr(agent, "complete_with_tools", fake_complete_with_tools)
+    monkeypatch.setattr(agent, "complete", fake_complete)
+    await agent.execute_task(task_id)
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        note = await db.scalar(
+            __import__("sqlalchemy").select(ProjectNote).where(ProjectNote.project_id == project_id)
+        )
+        assert task.status == "completed"
+        assert note and note.content == "Saved through native calling"
+        assert observed["tools"][0]["function"]["name"] == "nova_tool_0"
+        assert observed["tools"][0]["function"]["parameters"]["required"] == ["title", "content"]
 
 
 @pytest.mark.asyncio
@@ -209,7 +328,7 @@ async def test_provider_credentials_are_not_returned(credentials, test_db, monke
         response = await client.post(
             "/api/providers",
             headers=headers,
-            json={"name": "Private provider", "kind": "openai", "model": "test", "api_key": "test-secret-value"},
+            json={"name": "Private provider", "kind": "groq", "model": "test", "api_key": "test-secret-value"},
         )
         assert response.status_code == 201
         assert "test-secret-value" not in response.text
