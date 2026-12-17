@@ -281,13 +281,32 @@ async function loadTasks() {
 
 async function loadProviders() {
   state.providers = await api("/api/providers");
-  $("#provider-list").innerHTML = state.providers.length ? state.providers.map((provider) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(provider.name)}</span><span class="row-sub">${esc(provider.kind)} · ${esc(provider.model)} · credential ${provider.has_key ? "stored" : "missing"} ${provider.is_fallback ? "· fallback" : ""}</span></span>${statusPill(provider.enabled ? "enabled" : "disabled")}<span class="row-actions"><button class="button secondary provider-test" data-id="${esc(provider.id)}">Test</button><button class="text-button provider-toggle" data-id="${esc(provider.id)}" data-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button><button class="text-button provider-delete" data-id="${esc(provider.id)}">Delete</button></span></div>`).join("") : `<div class="empty-state">No provider configured. Add one above. Credentials are encrypted by the backend.</div>`;
+  $("#provider-list").innerHTML = state.providers.length ? state.providers.map((provider) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(provider.name)}</span><span class="row-sub">${esc(provider.kind)} · ${esc(provider.model)} · credential ${provider.has_key ? "stored" : "missing"} ${provider.is_fallback ? "· fallback" : ""}</span></span>${statusPill(provider.enabled ? "enabled" : "disabled")}<span class="row-actions"><button class="button secondary provider-test" data-id="${esc(provider.id)}">Test</button>${["groq", "openai", "openai-compatible"].includes(provider.kind) ? `<button class="text-button provider-models" data-id="${esc(provider.id)}" data-model="${esc(provider.model)}">Choose model</button><select class="provider-model hidden" data-id="${esc(provider.id)}" aria-label="Available models"></select><button class="text-button provider-model-save hidden" data-id="${esc(provider.id)}">Save model</button>` : ""}<button class="text-button provider-toggle" data-id="${esc(provider.id)}" data-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button><button class="text-button provider-delete" data-id="${esc(provider.id)}">Delete</button></span></div>`).join("") : `<div class="empty-state">No provider configured. Add one above. Credentials are encrypted by the backend.</div>`;
   setSelect($("#task-provider"), state.providers.filter((item) => item.enabled), (item) => `${item.name} — ${item.model}`, "Default enabled provider");
   $$(".provider-test").forEach((button) => button.addEventListener("click", async () => {
     button.disabled = true;
     try { const result = await api(`/api/providers/${button.dataset.id}/test`, { method: "POST" }); toast(`Connected. Provider replied: ${result.model_response}`); }
     catch (error) { toast(error.message, true); }
     finally { button.disabled = false; }
+  }));
+  $$(".provider-models").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const { models } = await api(`/api/providers/${button.dataset.id}/models`);
+      const select = $(`.provider-model[data-id="${CSS.escape(button.dataset.id)}"]`);
+      select.innerHTML = models.map((model) => `<option value="${esc(model)}">${esc(model)}</option>`).join("");
+      if (models.includes(button.dataset.model)) select.value = button.dataset.model;
+      select.classList.remove("hidden");
+      $(`.provider-model-save[data-id="${CSS.escape(button.dataset.id)}"]`).classList.remove("hidden");
+    } catch (error) { toast(error.message, true); }
+    finally { button.disabled = false; }
+  }));
+  $$(".provider-model-save").forEach((button) => button.addEventListener("click", async () => {
+    const select = $(`.provider-model[data-id="${CSS.escape(button.dataset.id)}"]`);
+    try {
+      await api(`/api/providers/${button.dataset.id}?model=${encodeURIComponent(select.value)}`, { method: "PATCH" });
+      toast("Provider model updated."); await loadProviders();
+    } catch (error) { toast(error.message, true); }
   }));
   $$(".provider-toggle").forEach((button) => button.addEventListener("click", async () => {
     try { await api(`/api/providers/${button.dataset.id}?enabled=${button.dataset.enabled !== "true"}`, { method: "PATCH" }); await loadProviders(); }

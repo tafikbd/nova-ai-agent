@@ -180,12 +180,131 @@ async def test_native_tool_call_rejects_malformed_arguments(credentials, monkeyp
         async def post(self, *args, **kwargs):
             return httpx.Response(
                 200,
-                json={"choices": [{"message": {"tool_calls": [{"function": {"name": "bad", "arguments": "[]"}}]}}]},
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {"id": "call_bad", "function": {"name": "allowed", "arguments": "[]"}}
+                                ]
+                            }
+                        }
+                    ]
+                },
             )
 
     monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [{"type": "function", "function": {"name": "allowed", "parameters": {"type": "object"}}}]
     with pytest.raises(providers.ProviderError, match="invalid native tool-call arguments"):
-        await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", [])
+        await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", tools)
+
+
+@pytest.mark.asyncio
+async def test_unknown_groq_tool_call_is_rejected(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_unknown",
+                                        "type": "function",
+                                        "function": {"name": "commentary", "arguments": "{}"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [{"type": "function", "function": {"name": "nova_tool_0", "parameters": {"type": "object"}}}]
+    with pytest.raises(providers.ProviderError, match="unsupported tool call 'commentary'"):
+        await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", tools)
+
+
+@pytest.mark.asyncio
+async def test_commentary_channel_is_text_not_a_tool(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "channel": "commentary", "content": "Planning safely."}}]},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [{"type": "function", "function": {"name": "nova_tool_0", "parameters": {"type": "object"}}}]
+    assert await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", tools) == (
+        "Planning safely.",
+        0,
+        0,
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_explain_key_model_and_rate_limit(credentials, monkeypatch):
+    class FakeClient:
+        def __init__(self, status):
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(self.status, json={"error": {"message": "provider detail"}})
+
+    for status, expected in (
+        (401, "API key is invalid"),
+        (404, "model is unavailable or not accessible"),
+        (429, "rate limit exceeded"),
+    ):
+        monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient(status))
+        with pytest.raises(providers.ProviderError, match=expected):
+            await providers.complete("groq", "key", "model", "", "system", "prompt")
+
+
+@pytest.mark.asyncio
+async def test_groq_model_discovery_uses_authenticated_models_endpoint(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def get(self, url, headers):
+            observed.update(url=url, headers=headers)
+            return httpx.Response(200, json={"data": [{"id": "model-a"}, {"id": "model-b"}]})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    assert await providers.list_models("groq", "key") == ["model-a", "model-b"]
+    assert observed == {
+        "url": "https://api.groq.com/openai/v1/models",
+        "headers": {"Authorization": "Bearer key"},
+    }
 
 
 @pytest.mark.asyncio
@@ -224,7 +343,7 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
 
     monkeypatch.setattr(agent, "complete", fake_complete)
 
-    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools):
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools, messages=None):
         response, input_tokens, output_tokens = await fake_complete(kind, api_key, model, base_url, system, prompt)
         return response, input_tokens, output_tokens, []
 
@@ -246,6 +365,7 @@ async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, mo
 async def test_agent_routes_native_tool_calls_through_allowlist(credentials, test_db, monkeypatch):
     async with test_db() as db:
         project = Project(name="Native tool project")
+        conversation = Conversation(title="Existing context", project_id=project.id)
         provider = ProviderConfig(
             name="Groq",
             kind="groq",
@@ -253,9 +373,20 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
             base_url="",
             encrypted_api_key=encrypt_secret("key"),
         )
-        db.add_all([project, provider])
+        db.add_all([project, conversation, provider])
         await db.commit()
-        task = Task(project_id=project.id, instruction="Save project context", provider_id=provider.id)
+        db.add_all(
+            [
+                ConversationMessage(conversation_id=conversation.id, role="user", content="Earlier user request"),
+                ConversationMessage(conversation_id=conversation.id, role="assistant", content="Earlier assistant reply"),
+            ]
+        )
+        task = Task(
+            project_id=project.id,
+            conversation_id=conversation.id,
+            instruction="Save project context",
+            provider_id=provider.id,
+        )
         db.add(task)
         await db.commit()
         task_id, project_id = task.id, project.id
@@ -263,9 +394,10 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
     monkeypatch.setattr(agent, "SessionLocal", test_db)
     observed = {}
 
-    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools):
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools, messages=None):
         assert kind == "groq"
         observed["tools"] = tools
+        observed["planner_messages"] = messages
         return "", 4, 2, [
             {
                 "id": "call_1",
@@ -274,7 +406,9 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
             }
         ]
 
-    async def fake_complete(kind, api_key, model, base_url, system, prompt):
+    async def fake_complete(kind, api_key, model, base_url, system, prompt, messages=None):
+        if messages:
+            observed["summary_messages"] = messages
         return "The project note was saved successfully.", 3, 1
 
     monkeypatch.setattr(agent, "complete_with_tools", fake_complete_with_tools)
@@ -289,6 +423,83 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
         assert note and note.content == "Saved through native calling"
         assert observed["tools"][0]["function"]["name"] == "nova_tool_0"
         assert observed["tools"][0]["function"]["parameters"]["required"] == ["title", "content"]
+        assert observed["planner_messages"][0]["role"] == "system"
+        assert [message["role"] for message in observed["planner_messages"]] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert observed["planner_messages"][1]["content"] == "Earlier user request"
+        assistant_call = next(message for message in observed["summary_messages"] if message["role"] == "assistant")
+        tool_result = next(message for message in observed["summary_messages"] if message["role"] == "tool")
+        assert assistant_call["tool_calls"][0]["id"] == tool_result["tool_call_id"] == "call_1"
+        assert json.loads(tool_result["content"])["saved"] is True
+
+
+@pytest.mark.asyncio
+async def test_groq_tool_validation_error_uses_validated_json_planner(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        project = Project(name="Fallback project")
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="available-model",
+            base_url="",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add_all([project, provider])
+        await db.commit()
+        task = Task(project_id=project.id, instruction="Save a note", provider_id=provider.id)
+        db.add(task)
+        await db.commit()
+        task_id, project_id = task.id, project.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+
+    async def reject_native_tools(*args, **kwargs):
+        raise providers.ProviderError(
+            "Groq rejected the request (HTTP 400): Tool call validation failed",
+            status_code=400,
+        )
+
+    async def fake_complete(kind, api_key, model, base_url, system, prompt):
+        if "You are NOVA," in system:
+            return (
+                json.dumps(
+                    {
+                        "plan": [
+                            {
+                                "title": "Save note",
+                                "tool": "project.save_note",
+                                "arguments": {"title": "Fallback", "content": "Validated JSON plan"},
+                            }
+                        ]
+                    }
+                ),
+                2,
+                1,
+            )
+        return "The note was saved successfully.", 2, 1
+
+    monkeypatch.setattr(agent, "complete_with_tools", reject_native_tools)
+    monkeypatch.setattr(agent, "complete", fake_complete)
+    await agent.execute_task(task_id)
+    async with test_db() as db:
+        saved = await db.get(Task, task_id)
+        note = await db.scalar(
+            __import__("sqlalchemy").select(ProjectNote).where(ProjectNote.project_id == project_id)
+        )
+        events = list(
+            (
+                await db.scalars(
+                    __import__("sqlalchemy").select(main.TaskEvent).where(main.TaskEvent.task_id == task_id)
+                )
+            ).all()
+        )
+        assert saved.status == "completed"
+        assert note and note.content == "Validated JSON plan"
+        assert any(event.kind == "provider_fallback" for event in events)
 
 
 @pytest.mark.asyncio
@@ -338,6 +549,60 @@ async def test_provider_credentials_are_not_returned(credentials, test_db, monke
         assert connection.json()["connected"] is True
         listing = await client.get("/api/providers", headers=headers)
         assert "test-secret-value" not in listing.text
+
+
+@pytest.mark.asyncio
+async def test_model_settings_discover_and_select_groq_model(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="retired-model",
+            base_url="",
+            encrypted_api_key=encrypt_secret("provider-secret"),
+        )
+        db.add(provider)
+        await db.commit()
+        provider_id = provider.id
+
+    calls = []
+
+    async def fake_list_models(kind, api_key, base_url):
+        calls.append((kind, api_key, base_url))
+        return ["current-model"]
+
+    monkeypatch.setattr(main, "list_models", fake_list_models)
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        headers = {"Authorization": "Bearer test-token"}
+        response = await client.get(f"/api/providers/{provider_id}/models", headers=headers)
+        assert response.status_code == 200
+        assert response.json() == {"models": ["current-model"]}
+        assert "provider-secret" not in response.text
+        updated = await client.patch(
+            f"/api/providers/{provider_id}?model=current-model",
+            headers=headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["model"] == "current-model"
+    assert calls == [("groq", "provider-secret", "")]
+
+    async with test_db() as db:
+        task = Task(instruction="use selected model", provider_id=provider_id)
+        db.add(task)
+        await db.commit()
+        selected = await agent._provider_for_task(db, task)
+        assert selected.id == provider_id
+        assert selected.model == "current-model"
+        requested_models = []
+
+        async def fake_complete(kind, api_key, model, base_url, system, prompt):
+            requested_models.append(model)
+            return "OK", 1, 1
+
+        monkeypatch.setattr(agent, "complete", fake_complete)
+        await agent._invoke(db, selected, "system", "prompt")
+        assert requested_models == ["current-model"]
 
 
 @pytest.mark.asyncio

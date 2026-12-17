@@ -37,7 +37,7 @@ from .models import (
 )
 from .migrations import run_migrations
 from .plugins import discover_bundled_plugins, discover_skills, validate_manifest, validate_skill_package
-from .providers import ProviderError, complete
+from .providers import ProviderError, complete, list_models
 from .roles import SPECIALISTS
 from .security import decrypt_secret, encrypt_secret, redact_secrets, require_auth, signed_state, verify_state
 
@@ -458,23 +458,46 @@ async def test_provider(provider_id: str, _: str = Depends(require_auth), db: As
             "Reply with exactly OK.",
             "Connection test",
         )
-    except Exception as exc:
+    except (ProviderError, ValueError) as exc:
         raise _http_error(exc) from exc
     return {"connected": True, "model_response": result[0][:120], "input_tokens": result[1], "output_tokens": result[2]}
 
 
 @app.patch("/api/providers/{provider_id}")
-async def update_provider(provider_id: str, enabled: bool | None = None, is_fallback: bool | None = None, _: str = Depends(require_auth), db: AsyncSession = Depends(get_db)):
+async def update_provider(
+    provider_id: str,
+    enabled: bool | None = None,
+    is_fallback: bool | None = None,
+    model: str | None = Query(default=None, min_length=1, max_length=160),
+    _: str = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
     provider = await db.get(ProviderConfig, provider_id)
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
     if enabled is not None:
         provider.enabled = enabled
+    if model is not None:
+        model = model.strip()
+        if not model:
+            raise HTTPException(status_code=422, detail="Model ID cannot be empty")
+        provider.model = model
     if is_fallback:
         for item in (await db.scalars(select(ProviderConfig))).all():
             item.is_fallback = item.id == provider_id
     await db.commit()
     return _provider_json(provider)
+
+
+@app.get("/api/providers/{provider_id}/models")
+async def provider_models(provider_id: str, _: str = Depends(require_auth), db: AsyncSession = Depends(get_db)):
+    provider = await db.get(ProviderConfig, provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    try:
+        return {"models": await list_models(provider.kind, decrypt_secret(provider.encrypted_api_key), provider.base_url)}
+    except (ProviderError, ValueError) as exc:
+        raise _http_error(exc) from exc
 
 
 @app.delete("/api/providers/{provider_id}", status_code=204)
