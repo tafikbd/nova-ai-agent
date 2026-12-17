@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10141c">
+  <link rel="icon" href="data:,">
+  <title>NOVA — AI development workspace</title>
+  <link rel="stylesheet" href="assets/styles.css">
+  <script defer src="assets/app.js"></script>
+</head>
+<body>
+  <div id="login" class="login-screen">
+    <form id="login-form" class="login-card">
+      <div class="brand-mark">N</div>
+      <p class="eyebrow">NOVA AI AGENT</p>
+      <h1>Your development workspace</h1>
+      <p class="muted">Connect to your NOVA API using the admin bearer token configured on your server.</p>
+      <label for="api-url">API base URL</label>
+      <input id="api-url" type="url" placeholder="https://your-nova-api.onrender.com" autocomplete="url">
+      <label for="api-token">NOVA access token</label>
+      <input id="api-token" type="password" placeholder="Paste NOVA_API_TOKEN" autocomplete="current-password" required>
+      <button class="button primary wide" type="submit">Connect securely</button>
+      <p id="login-error" class="error-text" role="alert"></p>
+    </form>
+  </div>
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar">
+      <a class="brand" href="#" data-nav="dashboard"><span class="brand-mark small">N</span><span>NOVA<span class="brand-sub">AI WORKSPACE</span></span></a>
+      <div class="workspace-label">WORKSPACE</div>
+      <nav id="navigation" aria-label="Main navigation">
+        <button class="nav-link active" data-nav="dashboard"><span>⌂</span>Home</button>
+        <button class="nav-link" data-nav="workspace"><span>✳</span>AI Workspace</button>
+        <button class="nav-link" data-nav="projects"><span>▤</span>Projects</button>
+        <button class="nav-link" data-nav="github"><span>⌘</span>GitHub</button>
+        <button class="nav-link" data-nav="tasks"><span>◷</span>Tasks &amp; logs</button>
+        <button class="nav-link" data-nav="agents"><span>◉</span>Agents</button>
+        <button class="nav-link" data-nav="plugins"><span>◈</span>Plugins</button>
+        <button class="nav-link" data-nav="skills"><span>✧</span>Skills library</button>
+        <button class="nav-link" data-nav="mcp"><span>⌬</span>MCP connections</button>
+        <button class="nav-link" data-nav="models"><span>⏣</span>Model settings</button>
+        <button class="nav-link" data-nav="memory"><span>▧</span>Memory &amp; knowledge</button>
+        <button class="nav-link" data-nav="usage"><span>◫</span>Usage &amp; activity</button>
+        <button class="nav-link" data-nav="security"><span>⬡</span>Security</button>
+        <button class="nav-link" data-nav="settings"><span>⚙</span>Settings</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <span class="status-dot"></span><span id="connection-status">API connected</span>
+        <button id="logout" class="quiet-button" title="Disconnect">↗</button>
+      </div>
+    </aside>
+    <main class="main-content">
+      <header class="topbar">
+        <button id="mobile-menu" class="icon-button" aria-label="Toggle navigation">☰</button>
+        <div><span class="breadcrumb">NOVA</span><span class="breadcrumb-separator">/</span><span id="page-title">Home</span></div>
+        <div class="topbar-actions"><span class="online-chip"><i></i> Connected</span><span class="avatar">N</span></div>
+      </header>
+      <div id="toast" role="status" class="toast hidden"></div>
+      <section id="section-dashboard" class="page-section">
+        <div class="page-heading"><div><p class="eyebrow">OVERVIEW</p><h1>Welcome to NOVA</h1><p class="muted">Your AI development workspace, connected to live project data.</p></div><button class="button primary" data-go="workspace">＋ New task</button></div>
+        <div id="dashboard-metrics" class="metric-grid"></div>
+        <div class="dashboard-grid">
+          <div class="card"><div class="card-heading"><div><h2>Recent tasks</h2><p class="muted">Latest work recorded by NOVA</p></div><button class="text-button" data-go="tasks">View all →</button></div><div id="recent-tasks" class="list-stack"></div></div>
+          <div class="card"><div class="card-heading"><div><h2>Quick start</h2><p class="muted">Connect the pieces for your first task</p></div></div><div class="quick-list"><button data-go="models"><b>01</b><span><strong>Connect an AI model</strong><small>Configure a provider key on the server</small></span><i>→</i></button><button data-go="projects"><b>02</b><span><strong>Create a project</strong><small>Add context to guide agent work</small></span><i>→</i></button><button data-go="github"><b>03</b><span><strong>Connect GitHub</strong><small>Inspect repositories and stage changes</small></span><i>→</i></button></div></div>
+        </div>
+      </section>
+      <section id="section-workspace" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">EXECUTION</p><h1>AI Workspace</h1><p class="muted">Describe a task. NOVA plans, executes approved tools, verifies results, and records each step.</p></div></div>
+        <div class="workspace-layout">
+          <form id="task-form" class="card task-composer"><label for="task-project">Project context</label><select id="task-project"><option value="">No project selected</option></select><label for="task-conversation">Conversation</label><select id="task-conversation"><option value="">New conversation</option></select><label for="task-instruction">What should NOVA do?</label><textarea id="task-instruction" rows="8" maxlength="12000" required placeholder="e.g. Inspect the connected repository and summarize its architecture."></textarea><label for="task-provider">AI provider</label><select id="task-provider"><option value="">Default enabled provider</option></select><button class="button primary wide" type="submit">✳ &nbsp; Plan and start task</button><p class="subtle">Repository writes and MCP calls always require separate approval.</p></form>
+          <div class="card task-output"><div class="card-heading"><div><h2>Execution trace</h2><p id="current-task-status" class="muted">Your task plan and live logs will appear here.</p></div></div><div id="task-plan" class="plan-list empty-state">No active task selected.</div><div id="task-result" class="result-box hidden"></div></div>
+        </div>
+        <div class="card"><div class="card-heading"><div><h2>Conversation history</h2><p class="muted">Persistent user and assistant messages for this workspace thread</p></div><div class="button-row"><button id="new-conversation" class="button secondary">New conversation</button><button id="delete-conversation" class="text-button">Delete thread</button></div></div><div id="conversation-history" class="list-stack empty-state">Select or create a conversation to view its history.</div></div>
+      </section>
+      <section id="section-projects" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">YOUR WORK</p><h1>Projects</h1><p class="muted">Project instructions and links are included in agent planning context.</p></div></div>
+        <div class="card"><h2>Create a project</h2><form id="project-form" class="form-grid"><label>Project name<input name="name" required maxlength="160" placeholder="e.g. Nova Mobile App"></label><label>GitHub repository (optional)<input name="github_repo" placeholder="owner/repository"></label><label class="span-two">Description<textarea name="description" rows="2"></textarea></label><label class="span-two">Agent instructions<textarea name="instructions" rows="3" placeholder="Goals, constraints, architecture, and project conventions"></textarea></label><div class="span-two"><button class="button primary" type="submit">Create project</button></div></form></div>
+        <div id="project-list" class="project-grid"></div>
+      </section>
+      <section id="section-github" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">INTEGRATION</p><h1>GitHub repositories</h1><p class="muted">Authenticated through GitHub OAuth. Repository permissions are checked by GitHub.</p></div><button id="github-connect" class="button primary">Connect GitHub</button></div>
+        <div class="card connection-card"><div><h2>Account connection</h2><p id="github-status" class="muted">Checking connection…</p></div><button id="github-disconnect" class="button secondary hidden">Disconnect</button></div>
+        <div class="github-grid"><div class="card"><div class="card-heading"><div><h2>Accessible repositories</h2><p class="muted">Loaded from the connected GitHub account</p></div><button id="refresh-repos" class="text-button">Refresh</button></div><div id="repo-list" class="list-stack empty-state">Connect GitHub to load repositories.</div></div>
+        <div class="card"><h2>Inspect repository</h2><form id="github-inspect-form" class="form-grid"><label>Repository<input name="repository" placeholder="owner/repo" required></label><label>Branch or ref<input name="ref" placeholder="default branch (optional)"></label><label class="span-two">Repository file path<input name="path" placeholder="README.md" required></label><div class="span-two button-row"><button class="button secondary" type="submit">Read file</button><button id="pulls-button" class="button secondary" type="button">List pull requests</button></div></form><div id="github-pull-list" class="list-stack"></div><pre id="github-inspect-result" class="code-output hidden"></pre></div></div>
+        <div class="card"><h2>Search repository code</h2><form id="github-search-form" class="inline-form"><input name="query" required maxlength="200" placeholder="Search terms or GitHub code query, e.g. repo:owner/name TODO"><button class="button secondary" type="submit">Search code</button></form><div id="github-search-results" class="list-stack"></div></div>
+        <div class="card"><div class="card-heading"><div><h2>Propose a change</h2><p class="muted">Exact diff scope is shown before an explicit execution approval.</p></div></div><form id="github-proposal-form" class="form-grid"><label>Action<select name="action"><option value="put_file">Create or update file</option><option value="delete_file">Delete file</option><option value="create_branch">Create branch</option><option value="create_pull_request">Open pull request</option></select></label><label>Repository<input name="repository" placeholder="owner/repo" required></label><label>Target branch<input name="branch" placeholder="feature/your-change" required></label><label>Base branch<input name="base" placeholder="main (for branches and PRs)"></label><label class="span-two">File path<input name="path" placeholder="src/file.py"></label><label class="span-two">New file content<textarea name="content" rows="5" placeholder="Full proposed contents (for create/update)"></textarea></label><label class="span-two">Commit message / PR title<input name="message" placeholder="Describe this change"></label><label class="span-two">PR body (optional)<textarea name="body" rows="2"></textarea></label><div class="span-two"><button class="button primary" type="submit">Create approval proposal</button></div></form></div>
+        <div class="card"><h2>Pending and completed approvals</h2><div id="approval-list" class="list-stack"></div></div>
+      </section>
+      <section id="section-tasks" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">EXECUTION HISTORY</p><h1>Tasks and logs</h1><p class="muted">Task status reflects confirmed tool execution and provider results.</p></div><button class="button primary" data-go="workspace">＋ New task</button></div>
+        <div class="card"><div id="task-list" class="list-stack"></div></div>
+      </section>
+      <section id="section-agents" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">ORCHESTRATION</p><h1>Agents</h1><p class="muted">Specialized role instructions are coordinated by NOVA's main planner and share only scoped task context.</p></div></div>
+        <div id="agent-list" class="agent-grid"></div>
+      </section>
+      <section id="section-plugins" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">EXTENSIONS</p><h1>Plugins</h1><p class="muted">Install validated manifest and instruction packages. Untrusted plugin code is never executed.</p></div></div>
+        <div class="card"><h2>Add supported plugin package</h2><p class="muted">Paste a JSON object with a Codex-style manifest and optional skills array. New packages are disabled until you review and enable them.</p><form id="plugin-form"><label>Plugin package JSON<textarea name="package" rows="10" required placeholder='{"manifest":{"name":"example-plugin","version":"1.0.0","description":"Example plugin","permissions":[]}}'></textarea></label><button class="button primary" type="submit">Validate and install</button></form></div>
+        <div id="plugin-list" class="plugin-grid"></div>
+      </section>
+      <section id="section-skills" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">CAPABILITIES</p><h1>Skills library</h1><p class="muted">Skills are discovered from SKILL.md files and available as planning context.</p></div></div><div id="skill-list" class="skill-grid"></div>
+      </section>
+      <section id="section-mcp" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">TOOL CONNECTIONS</p><h1>MCP connections</h1><p class="muted">Streamable HTTP JSON-RPC servers; tool execution requires a confirmation for every call.</p></div></div>
+        <div class="card"><h2>Register an MCP server</h2><form id="mcp-form" class="form-grid"><label>Display name<input name="name" required maxlength="100"></label><label>Streamable HTTP URL<input name="url" type="url" required placeholder="https://mcp.example.com/mcp"></label><label class="span-two">Bearer token (optional)<input name="bearer_token" type="password" autocomplete="new-password"></label><div class="span-two"><button class="button primary" type="submit">Register server</button></div></form></div><div id="mcp-list" class="list-stack"></div>
+      </section>
+      <section id="section-models" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">AI CONFIGURATION</p><h1>Model settings</h1><p class="muted">Provider keys are encrypted on the backend and never returned to the browser.</p></div></div>
+        <div class="card"><h2>Add an AI provider</h2><form id="provider-form" class="form-grid"><label>Display name<input name="name" required placeholder="OpenAI production"></label><label>Provider<select name="kind"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Google Gemini</option><option value="openai-compatible">OpenAI-compatible</option></select></label><label>Model<input name="model" required placeholder="Model identifier"></label><label>API key<input name="api_key" type="password" required autocomplete="new-password"></label><label class="span-two">API base URL (optional)<input name="base_url" placeholder="https://api.example.com/v1"></label><label class="check-label span-two"><input name="is_fallback" type="checkbox"> Use as fallback when the primary provider fails</label><div class="span-two"><button class="button primary" type="submit">Save encrypted provider</button></div></form></div>
+        <div id="provider-list" class="list-stack"></div>
+      </section>
+      <section id="section-memory" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">PROJECT CONTEXT</p><h1>Memory and knowledge</h1><p class="muted">Inspect, search, add, or delete project notes. Secrets are not stored in notes by NOVA.</p></div></div>
+        <div class="card"><form id="memory-search" class="inline-form"><label for="memory-project">Project</label><select id="memory-project" required></select><input id="memory-query" placeholder="Search project notes"><button class="button secondary" type="submit">Search</button></form></div>
+        <div class="card"><h2>Add project note</h2><form id="note-form" class="form-grid"><label class="span-two">Title<input name="title" required maxlength="200"></label><label class="span-two">Knowledge<textarea name="content" rows="4" required maxlength="12000"></textarea></label><div class="span-two"><button class="button primary" type="submit">Save note</button></div></form></div><div id="note-list" class="list-stack"></div>
+      </section>
+      <section id="section-usage" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">OBSERVABILITY</p><h1>Usage and activity</h1><p class="muted">Usage counts come from model-reported tokens when returned by the provider.</p></div></div><div id="usage-metrics" class="metric-grid"></div><div class="card"><h2>Recent task activity</h2><div id="usage-list" class="list-stack"></div></div>
+      </section>
+      <section id="section-security" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">TRUST BOUNDARIES</p><h1>Security and permissions</h1><p class="muted">Review how credentials, external inputs, and write permissions are handled.</p></div></div>
+        <div id="security-state" class="security-grid"></div>        <div class="card"><h2>Pending tool approvals</h2><p class="muted">GitHub writes and agent-requested MCP calls require a separately confirmed action. Review target and complete payload first.</p><div id="security-approvals" class="list-stack"></div></div>
+      </section>
+      <section id="section-settings" class="page-section hidden">
+        <div class="page-heading"><div><p class="eyebrow">PREFERENCES</p><h1>Settings</h1><p class="muted">Configure this browser connection. API keys for providers stay on the backend.</p></div></div>
+        <div class="card"><h2>API connection</h2><form id="settings-form" class="form-grid"><label class="span-two">Backend API base URL<input id="settings-api-url" type="url"></label><div class="span-two button-row"><button class="button primary" type="submit">Save API URL</button><button id="clear-session" class="button danger" type="button">Remove browser session</button></div></form></div>
+        <div class="card"><h2>Data lifecycle</h2><p class="muted">Delete project notes or projects from their respective pages. Tasks and execution logs are retained in the configured database. To erase all local data, back up then remove the SQLite database file or clear the managed PostgreSQL database.</p></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

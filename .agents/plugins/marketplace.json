@@ -1,0 +1,12 @@
+{
+  "name": "nova-curated",
+  "interface": {"displayName": "NOVA Plugins"},
+  "plugins": [
+    {
+      "name": "github-development",
+      "source": {"source": "local", "path": "./plugins/github-development"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_USE"},
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub Development"
+  short_description: "Inspect repositories and prepare approved changes"
+  default_prompt: "Review repository context before proposing a narrowly scoped change."

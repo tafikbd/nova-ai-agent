@@ -1,0 +1,21 @@
+{
+  "name": "github-development",
+  "version": "1.0.0",
+  "description": "Review repository context and prepare user-approved GitHub changes.",
+  "author": {"name": "NOVA"},
+  "license": "MIT",
+  "keywords": ["github", "development", "review"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks.json",
+  "permissions": ["github:read", "github:write:approval-required"],
+  "tools": [],
+  "interface": {
+    "displayName": "GitHub Development",
+    "shortDescription": "Inspect repositories and stage reviewed changes",
+    "developerName": "NOVA",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": ["Inspect my repository and summarize its structure."]
+  }
+}
