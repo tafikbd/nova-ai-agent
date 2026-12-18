@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -365,6 +366,131 @@ async def test_provider_errors_explain_key_model_and_rate_limit(credentials, mon
         monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient(status))
         with pytest.raises(providers.ProviderError, match=expected):
             await providers.complete("groq", "key", "model", "", "system", "prompt")
+
+
+@pytest.mark.asyncio
+async def test_groq_compacts_old_history_without_truncating_the_current_task(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed["payload"] = json
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    messages = [
+        {"role": "system", "content": "Keep these planner instructions intact."},
+        *[
+            {"role": "user" if index % 2 == 0 else "assistant", "content": f"old-{index} " + "x" * 15000}
+            for index in range(20)
+        ],
+        {"role": "user", "content": "CURRENT ESSENTIAL TASK: preserve all these instructions"},
+    ]
+    await providers.complete("groq", "key", "model", "", "system", "prompt", messages=messages)
+    submitted = observed["payload"]["messages"]
+    assert len(submitted) == 3
+    assert submitted[0]["content"] == "Keep these planner instructions intact."
+    assert "Earlier conversation summary" in submitted[1]["content"]
+    assert "CURRENT ESSENTIAL TASK: preserve all these instructions" in submitted[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tool_definitions_are_deduplicated_and_oversized_ones_are_rejected(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed["payload"] = json
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    definition = {
+        "type": "function",
+        "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object"}},
+    }
+    await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", [definition, definition])
+    assert observed["payload"]["tools"] == [definition]
+
+    oversized = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "x" * providers.MAX_PROVIDER_REQUEST_BYTES,
+            "parameters": {"type": "object"},
+        },
+    }
+
+    class NoRequestClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            pytest.fail("Oversized definitions must fail before contacting the provider")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: NoRequestClient())
+    with pytest.raises(providers.ProviderError, match="request remains too large") as error:
+        await providers.complete_with_tools("groq", "key", "model", "", "system", "prompt", [oversized])
+    assert error.value.classification == "request_too_large"
+
+
+def test_large_tool_results_are_bounded_with_a_diagnostic():
+    bounded = agent._limited_tool_result({"content": "begin-" + "x" * 20000 + "-end"})
+    assert bounded["truncated"] is True
+    assert bounded["original_chars"] > 20000
+    assert bounded["preview"].startswith('{"content": "begin-')
+    assert bounded["preview"].endswith('-end"}')
+
+
+@pytest.mark.asyncio
+async def test_provider_413_is_classified_as_permanent_request_size_failure(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(413, json={"error": {"message": "payload too large"}})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    with pytest.raises(providers.ProviderError, match="request payload is too large") as error:
+        await providers.complete("groq", "key", "model", "", "system", "prompt")
+    assert error.value.status_code == 413
+    assert error.value.classification == "request_too_large"
+
+
+@pytest.mark.asyncio
+async def test_provider_429_parses_retry_after_and_token_limit_headers(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(
+                429,
+                json={"error": {"message": "rate limit"}},
+                headers={"Retry-After": "3", "x-ratelimit-remaining-tokens": "0"},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    with pytest.raises(providers.ProviderError, match="token rate limit exceeded.*retry after 3 seconds") as error:
+        await providers.complete("groq", "key", "model", "", "system", "prompt")
+    assert error.value.retry_after_seconds == 3
+    assert error.value.rate_limit_kind == "token"
+    assert error.value.classification == "token_rate_limit"
 
 
 @pytest.mark.asyncio
@@ -754,12 +880,182 @@ async def test_agent_routes_native_tool_calls_through_allowlist(credentials, tes
             "user",
         ]
         assert observed["planner_messages"][1]["content"] == "Earlier user request"
+        planner_context = json.loads(observed["planner_messages"][-1]["content"])
+        assert "available_tools" not in planner_context
+        assert "project.save_note" in planner_context["registered_tool_names"]
+        assert "github-development" not in planner_context["registered_tool_names"]
         summary_evidence = json.loads(observed["summary_messages"][1]["content"])
         trace = summary_evidence["tool_execution_trace"][0]
         assert trace["tool_call_id"] == "call_1"
         assert trace["name"] == "nova_tool_0"
         assert trace["arguments"] == {"title": "Scope", "content": "Saved through native calling"}
         assert trace["result"]["title"] == "Scope" and trace["result"]["saved"] is True
+
+
+@pytest.mark.asyncio
+async def test_provider_retries_are_bounded_and_do_not_retry_payload_errors(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="available-model",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add(provider)
+        await db.commit()
+        task = Task(instruction="Retry safely", provider_id=provider.id)
+        db.add(task)
+        await db.commit()
+        task_id, provider_id = task.id, provider.id
+
+    calls = []
+    delays = []
+
+    async def rate_limited(*args, **kwargs):
+        calls.append(1)
+        raise providers.ProviderError(
+            "Groq request rate limit exceeded (HTTP 429); retry after 2 seconds",
+            status_code=429,
+            classification="request_rate_limit",
+            retry_after_seconds=1.5,
+            rate_limit_kind="request",
+        )
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(agent, "complete", rate_limited)
+    monkeypatch.setattr(agent.asyncio, "sleep", fake_sleep)
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        provider = await db.get(ProviderConfig, provider_id)
+        with pytest.raises(providers.ProviderError, match="rate limit"):
+            await agent._invoke_internal(
+                db, agent.ProviderRoute(provider, None), task, "planner", "instructions", "request"
+            )
+        retry_events = list(
+            (
+                await db.scalars(
+                    __import__("sqlalchemy").select(main.TaskEvent).where(
+                        main.TaskEvent.task_id == task_id, main.TaskEvent.kind == "provider_retry"
+                    )
+                )
+            ).all()
+        )
+    assert len(calls) == 3
+    assert delays == [1.5, 1.5]
+    assert len(retry_events) == 2
+    assert all(event.data["rate_limit_kind"] == "request" for event in retry_events)
+
+    calls.clear()
+
+    async def too_large(*args, **kwargs):
+        calls.append(1)
+        raise providers.ProviderError(
+            "Groq request payload is too large (HTTP 413)",
+            status_code=413,
+            classification="request_too_large",
+        )
+
+    monkeypatch.setattr(agent, "complete", too_large)
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        provider = await db.get(ProviderConfig, provider_id)
+        with pytest.raises(providers.ProviderError, match="payload is too large"):
+            await agent._invoke_internal(
+                db, agent.ProviderRoute(provider, None), task, "planner", "instructions", "request"
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_cannot_execute_an_unregistered_skill_name(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        provider = ProviderConfig(
+            name="Groq",
+            kind="groq",
+            model="available-model",
+            encrypted_api_key=encrypt_secret("key"),
+        )
+        db.add(provider)
+        await db.commit()
+        task = Task(instruction="Use GitHub development", provider_id=provider.id)
+        db.add(task)
+        await db.commit()
+        task_id = task.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+    observed = {}
+
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools, messages=None):
+        observed["system"] = system
+        observed["tools"] = tools
+        return (
+            json.dumps(
+                {
+                    "plan": [
+                        {
+                            "title": "Use the bundled GitHub skill as a tool",
+                            "tool": "github-development",
+                            "arguments": {},
+                        }
+                    ]
+                }
+            ),
+            1,
+            1,
+            [],
+        )
+
+    monkeypatch.setattr(agent, "complete_with_tools", fake_complete_with_tools)
+    await agent.execute_task(task_id)
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        assert task.status == "failed"
+        assert "Planner requested unregistered tool 'github-development'" in task.error
+        assert "registered tools are:" in task.error
+    assert "github.repositories" in observed["system"]
+    assert "github-development is not an executable tool" in observed["system"]
+    assert all(definition["function"]["name"] != "github-development" for definition in observed["tools"])
+
+
+@pytest.mark.asyncio
+async def test_registered_github_read_tool_remains_available_and_read_only(credentials, test_db, monkeypatch):
+    encrypted_token = encrypt_secret("github-token")
+    async with test_db() as db:
+        connection = GitHubConnection(
+            login="test-user",
+            encrypted_token=encrypted_token,
+        )
+        task = Task(instruction="Read a repository file")
+        db.add_all([connection, task])
+        await db.commit()
+        task_id = task.id
+
+    observed = {}
+
+    async def fake_github_request(token, method, path):
+        observed.update(token=token, method=method, path=path)
+        return {
+            "type": "file",
+            "content": base64.b64encode(b"repository contents").decode("ascii"),
+        }
+
+    monkeypatch.setattr(agent, "github_request", fake_github_request)
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        tools = await agent._available_tools(db)
+        assert "github.read_file" in {tool["name"] for tool in tools}
+        assert "github-development" not in {tool["name"] for tool in tools}
+        result = await agent._run_tool(
+            db, task, "github.read_file", {"owner": "octo", "repo": "project", "path": "README.md"}
+        )
+    assert result == {"path": "README.md", "content": "repository contents", "untrusted": True}
+    assert observed == {
+        "token": encrypted_token,
+        "method": "GET",
+        "path": "/repos/octo/project/contents/README.md",
+    }
 
 
 @pytest.mark.asyncio
