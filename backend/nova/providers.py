@@ -1,5 +1,11 @@
 import json
+import logging
+import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -8,13 +14,37 @@ from .security import redact_secrets
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        classification: str | None = None,
+        retry_after_seconds: float | None = None,
+        rate_limit_kind: str | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.classification = classification
+        self.retry_after_seconds = retry_after_seconds
+        self.rate_limit_kind = rate_limit_kind
 
 
 OPENAI_COMPATIBLE_KINDS = {"openai", "groq", "openai-compatible"}
 NATIVE_TOOL_CALL_KINDS = OPENAI_COMPATIBLE_KINDS | {"anthropic", "gemini"}
+MAX_PROVIDER_REQUEST_BYTES = 512 * 1024
+MAX_PROVIDER_REQUEST_TOKENS = 64_000
+logger = logging.getLogger(__name__)
+_request_context: ContextVar[dict] = ContextVar("nova_provider_request_context", default={})
+
+
+@contextmanager
+def provider_request_context(**metadata):
+    token = _request_context.set(metadata)
+    try:
+        yield
+    finally:
+        _request_context.reset(token)
 
 
 async def complete(
@@ -42,8 +72,7 @@ async def complete_with_tools(
 ) -> tuple[str, int, int, list[dict]]:
     if kind not in NATIVE_TOOL_CALL_KINDS:
         raise ProviderError(f"Native tool calling is not supported for provider {kind}")
-    _validate_tool_definitions(tools)
-    return await _complete(kind, api_key, model, base_url, system, prompt, tools, messages)
+    return await _complete(kind, api_key, model, base_url, system, prompt, _deduplicate_tools(tools), messages)
 
 
 async def list_models(kind: str, api_key: str, base_url: str = "") -> list[str]:
@@ -147,6 +176,7 @@ async def _complete(
                     {"role": "user", "content": prompt},
                 ]
                 submitted_tools = tools or []
+                request_messages = _fit_openai_messages(request_messages, submitted_tools, model)
                 _validate_messages(request_messages, submitted_tools)
                 payload = {
                     "model": model,
@@ -156,10 +186,41 @@ async def _complete(
                 }
                 if submitted_tools:
                     payload["tools"] = submitted_tools
+                size = _request_size(payload)
+                if size["bytes"] > MAX_PROVIDER_REQUEST_BYTES or size["estimated_tokens"] > MAX_PROVIDER_REQUEST_TOKENS:
+                    raise ProviderError(
+                        "Provider request remains too large after compacting old conversation history "
+                        f"({size['bytes']} bytes; approximately {size['estimated_tokens']} tokens). "
+                        "Reduce optional context or tool definitions; task instructions were not truncated.",
+                        classification="request_too_large",
+                    )
+                logger.info(
+                    "provider_request",
+                    extra={
+                        **_request_context.get(),
+                        "provider": kind,
+                        "model_id": model,
+                        "request_size_bytes": size["bytes"],
+                        "request_size_estimate_tokens": size["estimated_tokens"],
+                        "conversation_message_count": len(request_messages),
+                        "tool_definition_count": len(submitted_tools),
+                    },
+                )
                 response = await client.post(
                     f"{root}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
+                )
+                logger.info(
+                    "provider_response",
+                    extra={
+                        **_request_context.get(),
+                        "provider": kind,
+                        "model_id": model,
+                        "http_status": response.status_code,
+                        "request_size_bytes": size["bytes"],
+                        "request_size_estimate_tokens": size["estimated_tokens"],
+                    },
                 )
                 data = _provider_json(response, _openai_provider_name(kind))
                 message = data["choices"][0]["message"]
@@ -189,11 +250,13 @@ async def _complete(
                         for tool in tools
                     ]
                     payload["tool_choice"] = {"type": "auto"}
+                size = _check_request_size(payload, "Anthropic", model, len(request_messages), len(tools or []))
                 response = await client.post(
                     f"{root}/messages",
                     headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
                     json=payload,
                 )
+                _log_provider_response("Anthropic", model, response.status_code, size)
                 data = _provider_json(response, "Anthropic")
                 content = data.get("content", [])
                 if not isinstance(content, list):
@@ -242,12 +305,14 @@ async def _complete(
                         }
                     ]
                     payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                size = _check_request_size(payload, "Gemini", model, len(request_contents), len(tools or []))
                 model_path = model.removeprefix("models/")
                 response = await client.post(
                     f"{root}/models/{quote(model_path, safe='-_.')}:generateContent",
                     params={"key": api_key},
                     json=payload,
                 )
+                _log_provider_response("Gemini", model, response.status_code, size)
                 data = _provider_json(response, "Gemini")
                 parts = [
                     part
@@ -500,13 +565,157 @@ def _provider_json(response: httpx.Response, name: str) -> dict:
             401: f"{name} API key is invalid (HTTP 401)",
             403: f"{name} API key lacks permission for this request (HTTP 403)",
             404: f"{name} model is unavailable or not accessible (HTTP 404)",
-            429: f"{name} rate limit exceeded (HTTP 429)",
+            413: f"{name} request payload is too large (HTTP 413)",
         }
         summary = status_messages.get(response.status_code, f"{name} request failed (HTTP {response.status_code})")
+        if response.status_code == 429:
+            rate_limit_kind = _rate_limit_kind(response, detail)
+            summary = f"{name} {rate_limit_kind} rate limit exceeded (HTTP 429)"
+            retry_after = _retry_after_seconds(response)
+            if retry_after is not None:
+                summary += f"; retry after {max(1, math.ceil(retry_after))} seconds"
+            raise ProviderError(
+                summary,
+                status_code=429,
+                classification=f"{rate_limit_kind}_rate_limit",
+                retry_after_seconds=retry_after,
+                rate_limit_kind=rate_limit_kind,
+            )
         if response.status_code == 400 or response.status_code >= 500:
             summary = f"{summary}: {redact_secrets(detail)[:400]}"
-        raise ProviderError(summary, status_code=response.status_code)
+        classification = "request_too_large" if response.status_code == 413 else None
+        raise ProviderError(summary, status_code=response.status_code, classification=classification)
     try:
         return response.json()
     except ValueError as exc:
         raise ProviderError(f"{name} returned invalid JSON") from exc
+
+
+def estimate_request_size(payload: dict) -> dict[str, int]:
+    return _request_size(payload)
+
+
+def _request_size(payload: dict) -> dict[str, int]:
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {"bytes": len(serialized), "estimated_tokens": math.ceil(len(serialized) / 3.5)}
+
+
+def _check_request_size(payload: dict, provider: str, model: str, message_count: int, tool_count: int) -> dict[str, int]:
+    size = _request_size(payload)
+    if size["bytes"] > MAX_PROVIDER_REQUEST_BYTES or size["estimated_tokens"] > MAX_PROVIDER_REQUEST_TOKENS:
+        raise ProviderError(
+            f"{provider} request remains too large ({size['bytes']} bytes; approximately "
+            f"{size['estimated_tokens']} tokens). Reduce optional context or tool definitions; "
+            "task instructions were not truncated.",
+            classification="request_too_large",
+        )
+    logger.info(
+        "provider_request",
+        extra={
+            **_request_context.get(),
+            "provider": provider,
+            "model_id": model,
+            "request_size_bytes": size["bytes"],
+            "request_size_estimate_tokens": size["estimated_tokens"],
+            "conversation_message_count": message_count,
+            "tool_definition_count": tool_count,
+        },
+    )
+    return size
+
+
+def _log_provider_response(provider: str, model: str, status: int, size: dict[str, int]) -> None:
+    logger.info(
+        "provider_response",
+        extra={
+            **_request_context.get(),
+            "provider": provider,
+            "model_id": model,
+            "http_status": status,
+            "request_size_bytes": size["bytes"],
+            "request_size_estimate_tokens": size["estimated_tokens"],
+        },
+    )
+
+
+def _fit_openai_messages(messages: list[dict], tools: list[dict], model: str) -> list[dict]:
+    def size_for(candidate: list[dict]) -> dict[str, int]:
+        payload = {"model": model, "messages": candidate, "temperature": 0.2, "tool_choice": "auto" if tools else "none"}
+        if tools:
+            payload["tools"] = tools
+        return _request_size(payload)
+
+    size = size_for(messages)
+    if size["bytes"] <= MAX_PROVIDER_REQUEST_BYTES and size["estimated_tokens"] <= MAX_PROVIDER_REQUEST_TOKENS:
+        return messages
+
+    if not messages or any(
+        not isinstance(message, dict)
+        or message.get("role") not in {"system", "user", "assistant"}
+        or "tool_calls" in message
+        or not isinstance(message.get("content"), (str, type(None)))
+        for message in messages
+    ):
+        return messages
+
+    system_messages = [message for message in messages if message.get("role") == "system"]
+    history = [message for message in messages if message.get("role") != "system"]
+    if len(history) < 2:
+        return messages
+
+    older_messages, latest_message = history[:-1], history[-1]
+    excerpts = []
+    for message in older_messages:
+        content = (message.get("content") or "").strip()
+        if content:
+            excerpt = content if len(content) <= 240 else f"{content[:160]} … {content[-60:]}"
+            excerpts.append(f"{message['role']}: {excerpt}")
+    summary = "Earlier conversation summary (context only; current request follows): " + "\n".join(excerpts)
+    summary = summary[:2400]
+    compacted = [*system_messages]
+    if summary:
+        compacted.append({"role": "user", "content": summary})
+    compacted.append(latest_message)
+    return compacted
+
+
+def _deduplicate_tools(tools: list[dict]) -> list[dict]:
+    if not isinstance(tools, list):
+        raise ProviderError("Tool definitions must be a list")
+    unique = {}
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if not isinstance(name, str):
+            raise ProviderError("Tool definition has an invalid function name")
+        existing = unique.get(name)
+        if existing is not None and existing != tool:
+            raise ProviderError(f"Tool definitions contain conflicting entries for {name}")
+        unique.setdefault(name, tool)
+    result = list(unique.values())
+    _validate_tool_definitions(result)
+    return result
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    value = response.headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _rate_limit_kind(response: httpx.Response, detail: str) -> str:
+    message = detail.lower()
+    remaining_tokens = response.headers.get("x-ratelimit-remaining-tokens")
+    if "token" in message or remaining_tokens == "0":
+        return "token"
+    return "request"
