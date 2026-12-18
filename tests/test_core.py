@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -86,6 +87,14 @@ def test_secret_encryption_and_plugin_validation(credentials):
     redacted = redact_secrets(f"token={fake_github_token}")
     assert fake_github_token not in redacted
     assert "[REDACTED_SECRET]" in redacted
+    event_data = agent._redact_event_data(
+        {"access_token": "plain-token-value", "input_tokens": 12, "nested": {"api_key": "plain-key-value"}}
+    )
+    assert event_data == {
+        "access_token": "[REDACTED_SECRET]",
+        "input_tokens": 12,
+        "nested": {"api_key": "[REDACTED_SECRET]"},
+    }
 
     manifest = {"name": "valid-plugin", "version": "1.0.0", "description": "A test plugin"}
     assert validate_manifest(manifest)["name"] == "valid-plugin"
@@ -105,7 +114,7 @@ def test_secret_encryption_and_plugin_validation(credentials):
     [
         ("openai", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
         ("groq", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
-        ("anthropic", "test-model", {"content": [{"text": "OK"}], "usage": {"input_tokens": 2, "output_tokens": 1}}),
+        ("anthropic", "test-model", {"content": [{"type": "text", "text": "OK"}], "usage": {"input_tokens": 2, "output_tokens": 1}}),
         ("gemini", "test-model", {"candidates": [{"content": {"parts": [{"text": "OK"}]}}], "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}}),
         ("openai-compatible", "test-model", {"choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
     ],
@@ -382,6 +391,238 @@ async def test_groq_model_discovery_uses_authenticated_models_endpoint(credentia
 
 
 @pytest.mark.asyncio
+async def test_anthropic_native_tool_call_request(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, headers, json):
+            observed.update(url=url, headers=headers, payload=json)
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "lookup",
+                            "input": {"query": "NOVA"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 4, "output_tokens": 2},
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Find a record",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            },
+        }
+    ]
+    response = await providers.complete_with_tools("anthropic", "secret", "claude-test", "", "system", "prompt", tools)
+    assert response == ("", 4, 2, [{"id": "toolu_1", "name": "lookup", "arguments": {"query": "NOVA"}}])
+    assert observed["url"] == "https://api.anthropic.com/v1/messages"
+    assert observed["headers"]["x-api-key"] == "secret"
+    assert observed["payload"]["tools"] == [
+        {
+            "name": "lookup",
+            "description": "Find a record",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        }
+    ]
+    assert observed["payload"]["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.asyncio
+async def test_gemini_native_tool_call_request(credentials, monkeypatch):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, params, json):
+            observed.update(url=url, params=params, payload=json)
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "lookup",
+                                            "args": {"query": "NOVA"},
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2},
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Find a record",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            },
+        }
+    ]
+    response = await providers.complete_with_tools("gemini", "secret", "models/gemini-test", "", "system", "prompt", tools)
+    assert response == (
+        "",
+        4,
+        2,
+        [{"id": "gemini-call-1", "name": "lookup", "arguments": {"query": "NOVA"}}],
+    )
+    assert observed["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent"
+    assert observed["params"] == {"key": "secret"}
+    assert observed["payload"]["tools"] == [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "lookup",
+                    "description": "Find a record",
+                    "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}},
+                }
+            ]
+        }
+    ]
+    assert observed["payload"]["toolConfig"] == {"functionCallingConfig": {"mode": "AUTO"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "response_body"),
+    [
+        ("anthropic", {"content": [{"type": "text", "text": "Text-only response"}], "usage": {}}),
+        ("gemini", {"candidates": [{"content": {"parts": [{"text": "Text-only response"}]}}], "usageMetadata": {}}),
+    ],
+)
+async def test_anthropic_and_gemini_text_only_request_formats(credentials, monkeypatch, kind, response_body):
+    observed = {}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, **kwargs):
+            observed.update(url=url, **kwargs)
+            return httpx.Response(200, json=response_body)
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    messages = [
+        {"role": "system", "content": "history system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    assert await providers.complete(kind, "key", "selected-model", "", "system", "prompt", messages) == (
+        "Text-only response",
+        0,
+        0,
+    )
+    assert "tools" not in observed["json"]
+    if kind == "anthropic":
+        assert observed["url"] == "https://api.anthropic.com/v1/messages"
+        assert observed["headers"] == {"x-api-key": "key", "anthropic-version": "2023-06-01"}
+        assert observed["json"]["system"] == "system"
+        assert observed["json"]["messages"] == [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+        ]
+    else:
+        assert observed["url"] == "https://generativelanguage.googleapis.com/v1beta/models/selected-model:generateContent"
+        assert observed["params"] == {"key": "key"}
+        assert observed["json"]["systemInstruction"] == {"parts": [{"text": "system"}]}
+        assert observed["json"]["contents"] == [
+            {"role": "user", "parts": [{"text": "first"}]},
+            {"role": "model", "parts": [{"text": "second"}]},
+        ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_404_reports_unavailable_model(credentials, monkeypatch):
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    with pytest.raises(providers.ProviderError, match="model is unavailable or not accessible") as error:
+        await providers.complete("gemini", "key", "retired-model", "", "system", "prompt")
+    assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_native_model_discovery_for_anthropic_and_gemini(credentials, monkeypatch):
+    observed = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def get(self, url, **kwargs):
+            observed.append((url, kwargs))
+            if "anthropic.com" in url:
+                return httpx.Response(200, json={"data": [{"id": "claude-live"}], "has_more": False})
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "models/gemini-live", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/embed-only", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    assert await providers.list_models("anthropic", "anthropic-secret") == ["claude-live"]
+    assert await providers.list_models("gemini", "gemini-secret") == ["gemini-live"]
+    assert observed[0] == (
+        "https://api.anthropic.com/v1/models",
+        {
+            "headers": {"x-api-key": "anthropic-secret", "anthropic-version": "2023-06-01"},
+            "params": {"limit": 1000},
+        },
+    )
+    assert observed[1] == (
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        {"params": {"key": "gemini-secret", "pageSize": 1000}},
+    )
+
+
+@pytest.mark.asyncio
 async def test_agent_plans_executes_logs_and_summarizes(credentials, test_db, monkeypatch):
     async with test_db() as db:
         project = Project(name="Agent project", instructions="Save a note")
@@ -540,14 +781,17 @@ async def test_groq_tool_validation_error_uses_validated_json_planner(credential
         task_id, project_id = task.id, project.id
 
     monkeypatch.setattr(agent, "SessionLocal", test_db)
+    calls = []
 
     async def reject_native_tools(*args, **kwargs):
+        calls.append(("native_tools", args[0], args[2]))
         raise providers.ProviderError(
-            "Groq rejected the request (HTTP 400): Tool call validation failed",
+            "Groq rejected native tools (HTTP 400): invalid tool schema",
             status_code=400,
         )
 
     async def fake_complete(kind, api_key, model, base_url, system, prompt):
+        calls.append(("text", kind, model))
         if "You are NOVA," in system:
             return (
                 json.dumps(
@@ -582,8 +826,17 @@ async def test_groq_tool_validation_error_uses_validated_json_planner(credential
             ).all()
         )
         assert saved.status == "completed"
+        assert saved.model_id == "available-model"
         assert note and note.content == "Validated JSON plan"
-        assert any(event.kind == "provider_fallback" for event in events)
+        planner_fallbacks = [event for event in events if event.kind == "provider_fallback"]
+        assert len(planner_fallbacks) == 1
+        assert planner_fallbacks[0].data["fallback_type"] == "json_planner"
+        assert planner_fallbacks[0].data["model_id"] == "available-model"
+    assert calls == [
+        ("native_tools", "groq", "available-model"),
+        ("text", "groq", "available-model"),
+        ("text", "groq", "available-model"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -749,6 +1002,10 @@ async def test_ai_workspace_task_uses_isolated_planner_and_agent_tool_config(cre
     assert result.status_code == 200
     assert result.json()["status"] == "completed"
     assert "Workspace task completed" in result.json()["result"]
+    assert result.json()["requested_provider_id"] == provider_id
+    assert result.json()["provider_id"] == provider_id
+    assert result.json()["requested_model_id"] == "available-model"
+    assert result.json()["model_id"] == "available-model"
     assert len(requests) == 3
     assert requests[0]["tool_choice"] == "auto" and "tools" in requests[0]
     assert requests[1]["tool_choice"] == "none" and "tools" not in requests[1]
@@ -767,7 +1024,10 @@ async def test_provider_fallback_uses_enabled_backup(credentials, test_db, monke
         fallback = ProviderConfig(name="fallback", kind="anthropic", model="f", base_url="", encrypted_api_key=encrypt_secret("fallback"), is_fallback=True)
         db.add_all([primary, fallback])
         await db.commit()
-        primary_id = primary.id
+        task = Task(instruction="use fallback", requested_provider_id=primary.id)
+        db.add(task)
+        await db.commit()
+        task_id = task.id
 
     calls = []
 
@@ -780,9 +1040,166 @@ async def test_provider_fallback_uses_enabled_backup(credentials, test_db, monke
     monkeypatch.setattr(agent, "complete", fail_primary)
     monkeypatch.setattr(agent, "SessionLocal", test_db)
     async with test_db() as db:
-        response = await agent._invoke(db, await db.get(ProviderConfig, primary_id), "system", "prompt")
-    assert response == ("backup response", 4, 2, fallback.id)
+        task = await db.get(Task, task_id)
+        route = await agent._provider_for_task(db, task)
+        response = await agent._invoke(db, route, task, "diagnostic", "system", "prompt")
+        assert response == ("backup response", 4, 2, fallback.id, fallback.model)
+        assert route.provider.id == fallback.id
+        assert task.provider_id == fallback.id
+        assert task.model_id == fallback.model
     assert calls == ["primary", "fallback"]
+
+
+@pytest.mark.asyncio
+async def test_provider_selection_is_deterministic_and_explicit(credentials, test_db):
+    created = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    async with test_db() as db:
+        providers_to_add = [
+            ProviderConfig(
+                id="z-provider",
+                name="Later primary",
+                kind="openai",
+                model="later-model",
+                encrypted_api_key=encrypt_secret("later-key"),
+                created_at=created + timedelta(days=1),
+            ),
+            ProviderConfig(
+                id="b-provider",
+                name="Tied primary B",
+                kind="openai",
+                model="tied-b-model",
+                encrypted_api_key=encrypt_secret("tied-b-key"),
+                created_at=created,
+            ),
+            ProviderConfig(
+                id="a-provider",
+                name="Tied primary A",
+                kind="openai",
+                model="tied-a-model",
+                encrypted_api_key=encrypt_secret("tied-a-key"),
+                created_at=created,
+            ),
+            ProviderConfig(
+                id="fallback-provider",
+                name="Fallback",
+                kind="gemini",
+                model="fallback-model",
+                encrypted_api_key=encrypt_secret("fallback-key"),
+                is_fallback=True,
+                created_at=created - timedelta(days=1),
+            ),
+            ProviderConfig(
+                id="disabled-provider",
+                name="Disabled",
+                kind="openai",
+                model="disabled-model",
+                encrypted_api_key=encrypt_secret("disabled-key"),
+                enabled=False,
+                created_at=created - timedelta(days=2),
+            ),
+        ]
+        db.add_all(providers_to_add)
+        default_task = Task(instruction="default")
+        explicit_task = Task(instruction="explicit", requested_provider_id="z-provider")
+        disabled_task = Task(instruction="disabled", requested_provider_id="disabled-provider")
+        missing_task = Task(instruction="missing", requested_provider_id="missing-provider")
+        db.add_all([default_task, explicit_task, disabled_task, missing_task])
+        await db.commit()
+
+        default_route = await agent._provider_for_task(db, default_task)
+        explicit_route = await agent._provider_for_task(db, explicit_task)
+        assert default_route.provider.id == "a-provider"
+        assert default_route.provider.model == "tied-a-model"
+        assert explicit_route.provider.id == "z-provider"
+        with pytest.raises(providers.ProviderError, match="requested provider is disabled"):
+            await agent._provider_for_task(db, disabled_task)
+        with pytest.raises(providers.ProviderError, match="requested provider no longer exists"):
+            await agent._provider_for_task(db, missing_task)
+
+
+@pytest.mark.asyncio
+async def test_fallback_is_sticky_across_all_task_stages(credentials, test_db, monkeypatch):
+    async with test_db() as db:
+        primary = ProviderConfig(
+            name="Primary",
+            kind="openai",
+            model="primary-model",
+            encrypted_api_key=encrypt_secret("primary-secret"),
+        )
+        fallback = ProviderConfig(
+            name="Fallback",
+            kind="anthropic",
+            model="fallback-model",
+            encrypted_api_key=encrypt_secret("fallback-secret"),
+            is_fallback=True,
+        )
+        db.add_all([primary, fallback])
+        await db.commit()
+        task = Task(
+            instruction="Research and document a provider route",
+            requested_provider_id=primary.id,
+        )
+        db.add(task)
+        await db.commit()
+        task_id, primary_id, fallback_id = task.id, primary.id, fallback.id
+
+    monkeypatch.setattr(agent, "SessionLocal", test_db)
+    requests = []
+    plan = {
+        "plan": [
+            {"title": "Research evidence", "agent": "research", "tool": None, "arguments": {}},
+            {"title": "Document evidence", "agent": "documentation", "tool": None, "arguments": {}},
+        ]
+    }
+
+    async def fake_complete_with_tools(kind, api_key, model, base_url, system, prompt, tools, messages=None):
+        requests.append((kind, model, "native_tools"))
+        if kind == "openai":
+            raise providers.ProviderError("Provider API key is invalid (HTTP 401)", status_code=401)
+        return json.dumps(plan), 5, 2, []
+
+    async def fake_complete(kind, api_key, model, base_url, system, prompt, messages=None):
+        requests.append((kind, model, "text"))
+        if "Research Agent" in system:
+            return "Research evidence verified.", 3, 1
+        if "Documentation Agent" in system:
+            return "Documentation evidence verified.", 3, 1
+        return "Task completed with both agent results.", 4, 2
+
+    monkeypatch.setattr(agent, "complete_with_tools", fake_complete_with_tools)
+    monkeypatch.setattr(agent, "complete", fake_complete)
+    await agent.execute_task(task_id)
+
+    async with test_db() as db:
+        task = await db.get(Task, task_id)
+        events = list(
+            (
+                await db.scalars(
+                    __import__("sqlalchemy").select(main.TaskEvent).where(main.TaskEvent.task_id == task_id)
+                )
+            ).all()
+        )
+        assert task.status == "completed"
+        assert task.requested_provider_id == primary_id
+        assert task.requested_model_id == "primary-model"
+        assert task.provider_id == fallback_id
+        assert task.model_id == "fallback-model"
+        assert len([event for event in events if event.kind == "provider_fallback"]) == 1
+        assert any(event.kind == "provider_error" and event.data["provider_id"] == primary_id for event in events)
+        assert all(
+            event.data.get("model_id") == "fallback-model"
+            for event in events
+            if event.kind in {"planner_result", "agent_result", "summary_result"}
+        )
+        assert "primary-secret" not in repr(events)
+        assert "fallback-secret" not in repr(events)
+    assert requests == [
+        ("openai", "primary-model", "native_tools"),
+        ("anthropic", "fallback-model", "native_tools"),
+        ("anthropic", "fallback-model", "text"),
+        ("anthropic", "fallback-model", "text"),
+        ("anthropic", "fallback-model", "text"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -790,21 +1207,43 @@ async def test_provider_credentials_are_not_returned(credentials, test_db, monke
     async def fake_complete(*_args):
         return "OK", 1, 1
 
+    async def fake_list_models(*_args):
+        return ["test"]
+
     monkeypatch.setattr(main, "complete", fake_complete)
+    monkeypatch.setattr(main, "list_models", fake_list_models)
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         headers = {"Authorization": "Bearer test-token"}
         response = await client.post(
             "/api/providers",
             headers=headers,
-            json={"name": "Private provider", "kind": "groq", "model": "test", "api_key": "test-secret-value"},
+            json={
+                "name": "Private provider",
+                "kind": "groq",
+                "model": "test",
+                "api_key": "test-secret-value",
+                "base_url": "https://provider.test/v1?api_key=embedded-url-secret",
+            },
         )
         assert response.status_code == 201
         assert "test-secret-value" not in response.text
+        assert "embedded-url-secret" not in response.text
         provider_id = response.json()["id"]
         connection = await client.post(f"/api/providers/{provider_id}/test", headers=headers)
         assert connection.status_code == 200
         assert connection.json()["connected"] is True
+        assert connection.json()["text_generation"] == "passed"
+        api_check = await client.post(
+            f"/api/providers/{provider_id}/test/connectivity",
+            headers=headers,
+        )
+        assert api_check.status_code == 200
+        assert api_check.json() == {
+            "connected": True,
+            "model_discovery": "passed",
+            "available_model_count": 1,
+        }
         listing = await client.get("/api/providers", headers=headers)
         assert "test-secret-value" not in listing.text
 
@@ -837,21 +1276,27 @@ async def test_model_settings_discover_and_select_groq_model(credentials, test_d
         assert response.status_code == 200
         assert response.json() == {"models": ["current-model"]}
         assert "provider-secret" not in response.text
+        unavailable = await client.patch(
+            f"/api/providers/{provider_id}?model=retired-model",
+            headers=headers,
+        )
+        assert unavailable.status_code == 422
         updated = await client.patch(
             f"/api/providers/{provider_id}?model=current-model",
             headers=headers,
         )
         assert updated.status_code == 200
         assert updated.json()["model"] == "current-model"
-    assert calls == [("groq", "provider-secret", "")]
+        assert updated.json()["model_validation"] == {"status": "verified"}
+    assert calls == [("groq", "provider-secret", "")] * 3
 
     async with test_db() as db:
         task = Task(instruction="use selected model", provider_id=provider_id)
         db.add(task)
         await db.commit()
         selected = await agent._provider_for_task(db, task)
-        assert selected.id == provider_id
-        assert selected.model == "current-model"
+        assert selected.provider.id == provider_id
+        assert selected.provider.model == "current-model"
         requested_models = []
 
         async def fake_complete(kind, api_key, model, base_url, system, prompt):
@@ -859,7 +1304,7 @@ async def test_model_settings_discover_and_select_groq_model(credentials, test_d
             return "OK", 1, 1
 
         monkeypatch.setattr(agent, "complete", fake_complete)
-        await agent._invoke(db, selected, "system", "prompt")
+        await agent._invoke(db, selected, task, "diagnostic", "system", "prompt")
         assert requested_models == ["current-model"]
 
 
@@ -984,7 +1429,7 @@ async def test_mcp_agent_approval_executes_only_after_confirmation(credentials, 
 
 
 @pytest.mark.asyncio
-async def test_schema_migration_adds_conversation_and_mcp_columns(tmp_path):
+async def test_schema_migration_adds_provider_route_and_existing_columns(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy.db'}")
     async with engine.begin() as connection:
         for statement in (
@@ -1006,6 +1451,7 @@ async def test_schema_migration_adds_conversation_and_mcp_columns(tmp_path):
             }
         )
         assert "conversation_id" in columns["tasks"]
+        assert {"requested_provider_id", "requested_model_id", "model_id"} <= columns["tasks"]
         assert {"session_id", "tools_json"} <= columns["mcp_servers"]
         assert "task_id" in columns["approvals"]
     await engine.dispose()

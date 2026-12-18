@@ -1,5 +1,6 @@
 import json
 import re
+from urllib.parse import quote
 
 import httpx
 
@@ -13,6 +14,7 @@ class ProviderError(RuntimeError):
 
 
 OPENAI_COMPATIBLE_KINDS = {"openai", "groq", "openai-compatible"}
+NATIVE_TOOL_CALL_KINDS = OPENAI_COMPATIBLE_KINDS | {"anthropic", "gemini"}
 
 
 async def complete(
@@ -38,46 +40,91 @@ async def complete_with_tools(
     tools: list[dict],
     messages: list[dict] | None = None,
 ) -> tuple[str, int, int, list[dict]]:
-    if kind not in OPENAI_COMPATIBLE_KINDS:
+    if kind not in NATIVE_TOOL_CALL_KINDS:
         raise ProviderError(f"Native tool calling is not supported for provider {kind}")
     _validate_tool_definitions(tools)
     return await _complete(kind, api_key, model, base_url, system, prompt, tools, messages)
 
 
 async def list_models(kind: str, api_key: str, base_url: str = "") -> list[str]:
-    if kind not in OPENAI_COMPATIBLE_KINDS:
+    if kind not in NATIVE_TOOL_CALL_KINDS:
         raise ProviderError(f"Model discovery is not supported for provider {kind}")
-    default_url = "https://api.groq.com/openai/v1" if kind == "groq" else "https://api.openai.com/v1"
-    root = (base_url or default_url).rstrip("/")
-    if not root.endswith("/v1"):
-        root += "/v1"
     timeout = httpx.Timeout(30, connect=10)
+    identifiers = set()
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
-            response = await client.get(
-                f"{root}/models",
-                headers={"Authorization": f"Bearer {api_key}"},
-            )
-            data = _provider_json(response, "Groq" if kind == "groq" else "OpenAI-compatible")
+            if kind in OPENAI_COMPATIBLE_KINDS:
+                root = _openai_root(kind, base_url)
+                response = await client.get(
+                    f"{root}/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                data = _provider_json(response, _openai_provider_name(kind))
+                models = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(models, list):
+                    raise ProviderError("Provider returned an unexpected model-list shape")
+                identifiers.update(
+                    model["id"]
+                    for model in models
+                    if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+                )
+            elif kind == "anthropic":
+                root = _anthropic_root(base_url)
+                params = {"limit": 1000}
+                last_id = None
+                while True:
+                    response = await client.get(
+                        f"{root}/models",
+                        headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                        params=params,
+                    )
+                    data = _provider_json(response, "Anthropic")
+                    models = data.get("data") if isinstance(data, dict) else None
+                    if not isinstance(models, list):
+                        raise ProviderError("Anthropic returned an unexpected model-list shape")
+                    identifiers.update(
+                        model["id"]
+                        for model in models
+                        if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+                    )
+                    if not data.get("has_more"):
+                        break
+                    next_id = data.get("last_id") or (models[-1].get("id") if models else None)
+                    if not isinstance(next_id, str) or not next_id or next_id == last_id:
+                        raise ProviderError("Anthropic returned an invalid model-list pagination cursor")
+                    last_id = next_id
+                    params["after_id"] = next_id
+            else:
+                root = _gemini_root(base_url)
+                params = {"key": api_key, "pageSize": 1000}
+                page_token = None
+                while True:
+                    if page_token:
+                        params["pageToken"] = page_token
+                    response = await client.get(f"{root}/models", params=params)
+                    data = _provider_json(response, "Gemini")
+                    models = data.get("models") if isinstance(data, dict) else None
+                    if not isinstance(models, list):
+                        raise ProviderError("Gemini returned an unexpected model-list shape")
+                    for model in models:
+                        if not isinstance(model, dict) or not isinstance(model.get("name"), str):
+                            continue
+                        methods = model.get("supportedGenerationMethods")
+                        if isinstance(methods, list) and "generateContent" in methods:
+                            identifiers.add(model["name"].removeprefix("models/"))
+                    next_token = data.get("nextPageToken")
+                    if not next_token:
+                        break
+                    if not isinstance(next_token, str) or next_token == page_token:
+                        raise ProviderError("Gemini returned an invalid model-list pagination token")
+                    page_token = next_token
         except httpx.TimeoutException as exc:
             raise ProviderError("Provider model-list request timed out") from exc
         except httpx.RequestError as exc:
             raise ProviderError(f"Could not connect to provider: {exc.__class__.__name__}") from exc
-    if not isinstance(data, dict):
-        raise ProviderError("Provider returned an unexpected model-list shape")
-    models = data.get("data")
-    if not isinstance(models, list):
-        raise ProviderError("Provider returned an unexpected model-list shape")
-    identifiers = sorted(
-        {
-            model["id"]
-            for model in models
-            if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
-        }
-    )
     if not identifiers:
         raise ProviderError("Provider did not return any available models")
-    return identifiers
+    return sorted(identifiers)
 
 
 async def _complete(
@@ -94,10 +141,7 @@ async def _complete(
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
             if kind in OPENAI_COMPATIBLE_KINDS:
-                default_url = "https://api.groq.com/openai/v1" if kind == "groq" else "https://api.openai.com/v1"
-                root = (base_url or default_url).rstrip("/")
-                if not root.endswith("/v1"):
-                    root += "/v1"
+                root = _openai_root(kind, base_url)
                 request_messages = messages if messages is not None else [
                     {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
@@ -117,49 +161,117 @@ async def _complete(
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
                 )
-                data = _provider_json(response, "Groq" if kind == "groq" else "OpenAI-compatible")
+                data = _provider_json(response, _openai_provider_name(kind))
                 message = data["choices"][0]["message"]
                 text = message.get("content") or ""
                 usage = data.get("usage") or {}
                 if tools is None and message.get("tool_calls"):
                     raise ProviderError("Provider returned a tool call when no tools were included in the request")
                 calls = _tool_calls(message, tools) if tools is not None else []
+                _require_response(text, calls)
                 return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), calls
             if kind == "anthropic":
-                root = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+                root = _anthropic_root(base_url)
+                request_messages = _anthropic_messages(messages, prompt)
+                payload = {
+                    "model": model,
+                    "max_tokens": 4096,
+                    "system": system,
+                    "messages": request_messages,
+                }
+                if tools:
+                    payload["tools"] = [
+                        {
+                            "name": tool["function"]["name"],
+                            "description": tool["function"].get("description", ""),
+                            "input_schema": tool["function"]["parameters"],
+                        }
+                        for tool in tools
+                    ]
+                    payload["tool_choice"] = {"type": "auto"}
                 response = await client.post(
                     f"{root}/messages",
                     headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
-                    json={
-                        "model": model,
-                        "max_tokens": 4096,
-                        "system": system,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
+                    json=payload,
                 )
                 data = _provider_json(response, "Anthropic")
-                text = "\n".join(part.get("text", "") for part in data.get("content", []))
+                content = data.get("content", [])
+                if not isinstance(content, list):
+                    raise ProviderError("Anthropic returned an unexpected response shape")
+                text = "\n".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+                calls = []
+                if tools is not None:
+                    calls = _validate_parsed_tool_calls(
+                        [
+                            {
+                                "id": part.get("id"),
+                                "name": part.get("name"),
+                                "arguments": part.get("input"),
+                            }
+                            for part in content
+                            if isinstance(part, dict) and part.get("type") == "tool_use"
+                        ],
+                        tools,
+                    )
                 usage = data.get("usage") or {}
-                return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), []
+                _require_response(text, calls)
+                return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), calls
             if kind == "gemini":
-                root = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+                root = _gemini_root(base_url)
+                request_contents = _gemini_contents(messages, prompt)
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system}]},
+                    "contents": request_contents,
+                    "generationConfig": {"temperature": 0.2},
+                }
+                if tools:
+                    payload["tools"] = [
+                        {
+                            "functionDeclarations": [
+                                {
+                                    "name": tool["function"]["name"],
+                                    "description": tool["function"].get("description", ""),
+                                    "parameters": _gemini_parameters(tool["function"]["parameters"]),
+                                }
+                                for tool in tools
+                            ]
+                        }
+                    ]
+                    payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+                model_path = model.removeprefix("models/")
                 response = await client.post(
-                    f"{root}/models/{model}:generateContent",
+                    f"{root}/models/{quote(model_path, safe='-_.')}:generateContent",
                     params={"key": api_key},
-                    json={
-                        "systemInstruction": {"parts": [{"text": system}]},
-                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.2},
-                    },
+                    json=payload,
                 )
                 data = _provider_json(response, "Gemini")
-                text = "".join(
-                    part.get("text", "")
+                parts = [
+                    part
                     for candidate in data.get("candidates", [])
                     for part in candidate.get("content", {}).get("parts", [])
-                )
+                ]
+                text = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+                calls = []
+                if tools is not None:
+                    calls = _validate_parsed_tool_calls(
+                        [
+                            {
+                                "id": f"gemini-call-{index}",
+                                "name": part["functionCall"].get("name"),
+                                "arguments": part["functionCall"].get("args"),
+                            }
+                            for index, part in enumerate(parts, start=1)
+                            if isinstance(part, dict) and isinstance(part.get("functionCall"), dict)
+                        ],
+                        tools,
+                    )
                 usage = data.get("usageMetadata") or {}
-                return text, int(usage.get("promptTokenCount", 0)), int(usage.get("candidatesTokenCount", 0)), []
+                _require_response(text, calls)
+                return text, int(usage.get("promptTokenCount", 0)), int(usage.get("candidatesTokenCount", 0)), calls
         except httpx.TimeoutException as exc:
             raise ProviderError("Provider request timed out") from exc
         except httpx.RequestError as exc:
@@ -167,6 +279,119 @@ async def _complete(
         except (AttributeError, KeyError, IndexError, TypeError) as exc:
             raise ProviderError("Provider returned an unexpected response shape") from exc
     raise ProviderError("Provider must be openai, groq, anthropic, gemini, or openai-compatible")
+
+
+def _openai_root(kind: str, base_url: str) -> str:
+    default_url = "https://api.groq.com/openai/v1" if kind == "groq" else "https://api.openai.com/v1"
+    root = (base_url or default_url).rstrip("/")
+    return root if root.endswith("/v1") else f"{root}/v1"
+
+
+def _openai_provider_name(kind: str) -> str:
+    if kind == "groq":
+        return "Groq"
+    if kind == "openai":
+        return "OpenAI"
+    return "OpenAI-compatible"
+
+
+def _anthropic_root(base_url: str) -> str:
+    root = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+    return root if root.endswith("/v1") else f"{root}/v1"
+
+
+def _gemini_root(base_url: str) -> str:
+    root = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    if not root.endswith(("/v1", "/v1beta")):
+        root += "/v1beta"
+    return root
+
+
+def _anthropic_messages(messages: list[dict] | None, prompt: str) -> list[dict]:
+    if messages is None:
+        return [{"role": "user", "content": prompt}]
+    converted = []
+    for message in messages:
+        if message.get("role") not in {"user", "assistant"}:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        role = message["role"]
+        if converted and converted[-1]["role"] == role:
+            converted[-1]["content"] += "\n" + content
+        else:
+            converted.append({"role": role, "content": content})
+    return converted or [{"role": "user", "content": prompt}]
+
+
+def _gemini_contents(messages: list[dict] | None, prompt: str) -> list[dict]:
+    if messages is None:
+        return [{"role": "user", "parts": [{"text": prompt}]}]
+    converted = []
+    for message in messages:
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        provider_role = "model" if role == "assistant" else "user"
+        if converted and converted[-1]["role"] == provider_role:
+            converted[-1]["parts"].append({"text": content})
+        else:
+            converted.append({"role": provider_role, "parts": [{"text": content}]})
+    return converted or [{"role": "user", "parts": [{"text": prompt}]}]
+
+
+def _gemini_parameters(schema: dict) -> dict:
+    allowed = {"type", "description", "enum", "format", "properties", "required", "items", "nullable"}
+    converted = {}
+    for key, value in schema.items():
+        if key not in allowed:
+            continue
+        if key == "type" and isinstance(value, str):
+            converted[key] = value.upper()
+        elif key == "properties" and isinstance(value, dict):
+            converted[key] = {
+                name: _gemini_parameters(property_schema)
+                for name, property_schema in value.items()
+                if isinstance(property_schema, dict)
+            }
+        elif key == "items" and isinstance(value, dict):
+            converted[key] = _gemini_parameters(value)
+        else:
+            converted[key] = value
+    return converted
+
+
+def _validate_parsed_tool_calls(calls: list[dict], tools: list[dict]) -> list[dict]:
+    allowed_names = {tool["function"]["name"] for tool in tools}
+    parsed = []
+    call_ids = set()
+    for call in calls:
+        call_id = call.get("id")
+        name = call.get("name")
+        arguments = call.get("arguments")
+        if not isinstance(name, str) or name not in allowed_names:
+            raise ProviderError(
+                f"Provider returned unsupported tool call {name!r}; it was not included in the request"
+            )
+        if (
+            not isinstance(call_id, str)
+            or not call_id
+            or call_id in call_ids
+            or not isinstance(arguments, dict)
+        ):
+            raise ProviderError("Provider returned invalid native tool-call arguments")
+        call_ids.add(call_id)
+        parsed.append({"id": call_id, "name": name, "arguments": arguments})
+    return parsed
+
+
+def _require_response(text: str, calls: list[dict]) -> None:
+    if not text.strip() and not calls:
+        raise ProviderError("Provider returned neither text nor tool calls")
 
 
 def _validate_tool_definitions(tools: list[dict]) -> None:
@@ -242,13 +467,7 @@ def _tool_calls(message: dict, tools: list[dict] | None) -> list[dict]:
         return []
     if not isinstance(calls, list):
         raise ProviderError("Provider returned an unexpected tool-call shape")
-    allowed_names = {
-        tool["function"]["name"]
-        for tool in (tools or [])
-        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
-    }
     parsed = []
-    call_ids = set()
     for call in calls:
         try:
             if not isinstance(call, dict) or call.get("type", "function") != "function":
@@ -258,19 +477,14 @@ def _tool_calls(message: dict, tools: list[dict] | None) -> list[dict]:
             if isinstance(arguments, str):
                 arguments = json.loads(arguments)
             name, call_id = function["name"], call.get("id")
-            if not isinstance(arguments, dict) or not isinstance(name, str) or not isinstance(call_id, str) or not call_id:
+            if not isinstance(arguments, dict):
                 raise ValueError
-            if call_id in call_ids:
-                raise ValueError
-            if name not in allowed_names:
-                raise ProviderError(f"Provider returned unsupported tool call {name!r}; it was not included in the request")
-            call_ids.add(call_id)
             parsed.append({"id": call_id, "name": name, "arguments": arguments})
         except ProviderError:
             raise
         except (KeyError, TypeError, ValueError) as exc:
             raise ProviderError("Provider returned invalid native tool-call arguments") from exc
-    return parsed
+    return _validate_parsed_tool_calls(parsed, tools or [])
 
 
 def _provider_json(response: httpx.Response, name: str) -> dict:
