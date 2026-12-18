@@ -251,7 +251,10 @@ async function watchTask(id) {
   }
 }
 function renderTask(task) {
-  $("#current-task-status").innerHTML = `${statusPill(task.status)} <span class="row-sub">${esc(task.error || "Live execution log")}</span>`;
+  const route = task.model_id
+    ? `Provider ${task.provider_id} · model ${task.model_id}`
+    : `Requested provider ${task.requested_provider_id || "default"}`;
+  $("#current-task-status").innerHTML = `${statusPill(task.status)} <span class="row-sub">${esc(route)}${task.error ? ` · ${esc(task.error)}` : ""}</span>`;
   const plan = Array.isArray(task.plan) ? task.plan : [];
   const events = task.events || [];
   $("#task-plan").innerHTML = plan.length ? plan.map((step, index) => {
@@ -275,14 +278,22 @@ async function inspectTask(id) {
 }
 async function loadTasks() {
   const tasks = await api("/api/tasks");
-  $("#task-list").innerHTML = tasks.length ? tasks.map((task) => `<button class="list-row task-open" data-id="${esc(task.id)}"><span class="row-main"><span class="row-title">${esc(task.instruction)}</span><span class="row-sub">${esc(when(task.created_at))} · ${Number(task.input_tokens) + Number(task.output_tokens)} model-reported tokens</span></span>${statusPill(task.status)}</button>`).join("") : `<div class="empty-state">No tasks have been submitted.</div>`;
+  $("#task-list").innerHTML = tasks.length ? tasks.map((task) => `<button class="list-row task-open" data-id="${esc(task.id)}"><span class="row-main"><span class="row-title">${esc(task.instruction)}</span><span class="row-sub">${esc(when(task.created_at))} · ${Number(task.input_tokens) + Number(task.output_tokens)} model-reported tokens${task.model_id ? ` · ${esc(task.model_id)}` : ""}</span></span>${statusPill(task.status)}</button>`).join("") : `<div class="empty-state">No tasks have been submitted.</div>`;
   $$(".task-open", $("#task-list")).forEach((row) => row.addEventListener("click", () => inspectTask(row.dataset.id)));
 }
 
 async function loadProviders() {
   state.providers = await api("/api/providers");
-  $("#provider-list").innerHTML = state.providers.length ? state.providers.map((provider) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(provider.name)}</span><span class="row-sub">${esc(provider.kind)} · ${esc(provider.model)} · credential ${provider.has_key ? "stored" : "missing"} ${provider.is_fallback ? "· fallback" : ""}</span></span>${statusPill(provider.enabled ? "enabled" : "disabled")}<span class="row-actions"><button class="button secondary provider-test" data-id="${esc(provider.id)}">Test</button>${["groq", "openai", "openai-compatible"].includes(provider.kind) ? `<button class="text-button provider-models" data-id="${esc(provider.id)}" data-model="${esc(provider.model)}">Choose model</button><select class="provider-model hidden" data-id="${esc(provider.id)}" aria-label="Available models"></select><button class="text-button provider-model-save hidden" data-id="${esc(provider.id)}">Save model</button>` : ""}<button class="text-button provider-toggle" data-id="${esc(provider.id)}" data-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button><button class="text-button provider-delete" data-id="${esc(provider.id)}">Delete</button></span></div>`).join("") : `<div class="empty-state">No provider configured. Add one above. Credentials are encrypted by the backend.</div>`;
+  $("#provider-list").innerHTML = state.providers.length ? state.providers.map((provider) => `<div class="list-row"><span class="row-main"><span class="row-title">${esc(provider.name)}</span><span class="row-sub">${esc(provider.kind)} · ${esc(provider.model)} · credential ${provider.has_key ? "stored" : "missing"} ${provider.is_fallback ? "· fallback" : ""}</span></span>${statusPill(provider.enabled ? "enabled" : "disabled")}<span class="row-actions"><button class="button secondary provider-connectivity" data-id="${esc(provider.id)}">Test API</button><button class="button secondary provider-test" data-id="${esc(provider.id)}">Test text</button>${["groq", "openai", "openai-compatible", "anthropic", "gemini"].includes(provider.kind) ? `<button class="text-button provider-models" data-id="${esc(provider.id)}" data-model="${esc(provider.model)}">Choose model</button><select class="provider-model hidden" data-id="${esc(provider.id)}" aria-label="Available models"></select><button class="text-button provider-model-save hidden" data-id="${esc(provider.id)}">Save model</button>` : ""}<button class="text-button provider-toggle" data-id="${esc(provider.id)}" data-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button><button class="text-button provider-delete" data-id="${esc(provider.id)}">Delete</button></span></div>`).join("") : `<div class="empty-state">No provider configured. Add one above. Credentials are encrypted by the backend.</div>`;
   setSelect($("#task-provider"), state.providers.filter((item) => item.enabled), (item) => `${item.name} — ${item.model}`, "Default enabled provider");
+  $$(".provider-connectivity").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const result = await api(`/api/providers/${button.dataset.id}/test/connectivity`, { method: "POST" });
+      toast(`API connected; ${result.available_model_count} models discovered.`);
+    } catch (error) { toast(error.message, true); }
+    finally { button.disabled = false; }
+  }));
   $$(".provider-test").forEach((button) => button.addEventListener("click", async () => {
     button.disabled = true;
     try { const result = await api(`/api/providers/${button.dataset.id}/test`, { method: "POST" }); toast(`Connected. Provider replied: ${result.model_response}`); }
@@ -304,8 +315,9 @@ async function loadProviders() {
   $$(".provider-model-save").forEach((button) => button.addEventListener("click", async () => {
     const select = $(`.provider-model[data-id="${CSS.escape(button.dataset.id)}"]`);
     try {
-      await api(`/api/providers/${button.dataset.id}?model=${encodeURIComponent(select.value)}`, { method: "PATCH" });
-      toast("Provider model updated."); await loadProviders();
+      const updated = await api(`/api/providers/${button.dataset.id}?model=${encodeURIComponent(select.value)}`, { method: "PATCH" });
+      toast(updated.model_validation?.status === "verified" ? "Provider model validated and updated." : `Model updated but not verified: ${updated.model_validation?.detail || "model discovery is unavailable"}.`);
+      await loadProviders();
     } catch (error) { toast(error.message, true); }
   }));
   $$(".provider-toggle").forEach((button) => button.addEventListener("click", async () => {

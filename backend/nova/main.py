@@ -104,7 +104,7 @@ class TaskInput(BaseModel):
     instruction: str = Field(min_length=1, max_length=12000)
     project_id: str | None = None
     conversation_id: str | None = None
-    provider_id: str | None = None
+    provider_id: str | None = Field(default=None, min_length=1, max_length=36)
 
 
 class ProviderInput(BaseModel):
@@ -334,8 +334,12 @@ async def delete_conversation(conversation_id: str, _: str = Depends(require_aut
 async def create_task(body: TaskInput, _: str = Depends(require_auth), db: AsyncSession = Depends(get_db)):
     if body.project_id and not await db.get(Project, body.project_id):
         raise HTTPException(status_code=404, detail="Project not found")
-    if body.provider_id and not await db.get(ProviderConfig, body.provider_id):
-        raise HTTPException(status_code=404, detail="Provider not found")
+    if body.provider_id:
+        selected_provider = await db.get(ProviderConfig, body.provider_id)
+        if not selected_provider:
+            raise HTTPException(status_code=404, detail="Selected provider not found")
+        if not selected_provider.enabled:
+            raise HTTPException(status_code=409, detail="Selected provider is disabled")
     conversation = await db.get(Conversation, body.conversation_id) if body.conversation_id else None
     if body.conversation_id and not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -348,7 +352,13 @@ async def create_task(body: TaskInput, _: str = Depends(require_auth), db: Async
     safe_instruction = redact_secrets(body.instruction)
     conversation.updated_at = models.now_utc()
     db.add(ConversationMessage(conversation_id=conversation.id, role="user", content=safe_instruction))
-    task = Task(instruction=safe_instruction, project_id=body.project_id, conversation_id=conversation.id, provider_id=body.provider_id, status="queued")
+    task = Task(
+        instruction=safe_instruction,
+        project_id=body.project_id,
+        conversation_id=conversation.id,
+        requested_provider_id=body.provider_id,
+        status="queued",
+    )
     db.add(task)
     await db.commit()
     db.add(TaskEvent(task_id=task.id, kind="status", message="Task accepted and queued", data={}))
@@ -418,7 +428,9 @@ async def stream_task_events(task_id: str, _: str = Depends(require_auth)):
 
 @app.get("/api/providers")
 async def list_providers(_: str = Depends(require_auth), db: AsyncSession = Depends(get_db)):
-    providers = list((await db.scalars(select(ProviderConfig).order_by(ProviderConfig.created_at))).all())
+    providers = list(
+        (await db.scalars(select(ProviderConfig).order_by(ProviderConfig.created_at, ProviderConfig.id))).all()
+    )
     return [_provider_json(item) for item in providers]
 
 
@@ -460,7 +472,38 @@ async def test_provider(provider_id: str, _: str = Depends(require_auth), db: As
         )
     except (ProviderError, ValueError) as exc:
         raise _http_error(exc) from exc
-    return {"connected": True, "model_response": result[0][:120], "input_tokens": result[1], "output_tokens": result[2]}
+    return {
+        "connected": True,
+        "text_generation": "passed",
+        "model_id": provider.model,
+        "model_response": result[0][:120],
+        "input_tokens": result[1],
+        "output_tokens": result[2],
+    }
+
+
+@app.post("/api/providers/{provider_id}/test/connectivity")
+async def test_provider_connectivity(
+    provider_id: str,
+    _: str = Depends(require_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    provider = await db.get(ProviderConfig, provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    try:
+        models = await list_models(
+            provider.kind,
+            decrypt_secret(provider.encrypted_api_key),
+            provider.base_url,
+        )
+    except (ProviderError, ValueError) as exc:
+        raise _http_error(exc) from exc
+    return {
+        "connected": True,
+        "model_discovery": "passed",
+        "available_model_count": len(models),
+    }
 
 
 @app.patch("/api/providers/{provider_id}")
@@ -475,18 +518,38 @@ async def update_provider(
     provider = await db.get(ProviderConfig, provider_id)
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
-    if enabled is not None:
-        provider.enabled = enabled
+    model_validation = {"status": "not_requested"}
     if model is not None:
         model = model.strip()
         if not model:
             raise HTTPException(status_code=422, detail="Model ID cannot be empty")
+        try:
+            available_models = await list_models(
+                provider.kind,
+                decrypt_secret(provider.encrypted_api_key),
+                provider.base_url,
+            )
+        except (ProviderError, ValueError) as exc:
+            model_validation = {
+                "status": "unverified",
+                "detail": redact_secrets(str(exc)),
+            }
+        else:
+            if model not in available_models:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Model {model!r} is not currently available for provider {provider.kind}",
+                )
+            model_validation = {"status": "verified"}
+    if enabled is not None:
+        provider.enabled = enabled
+    if model is not None:
         provider.model = model
     if is_fallback:
         for item in (await db.scalars(select(ProviderConfig))).all():
             item.is_fallback = item.id == provider_id
     await db.commit()
-    return _provider_json(provider)
+    return {**_provider_json(provider), "model_validation": model_validation}
 
 
 @app.get("/api/providers/{provider_id}/models")
@@ -999,7 +1062,24 @@ def _project_json(project: Project) -> dict:
 
 
 def _task_json(task: Task) -> dict:
-    return {"id": task.id, "project_id": task.project_id, "conversation_id": task.conversation_id, "instruction": task.instruction, "status": task.status, "plan": task.plan, "result": task.result, "error": task.error, "provider_id": task.provider_id, "input_tokens": task.input_tokens, "output_tokens": task.output_tokens, "created_at": task.created_at, "updated_at": task.updated_at}
+    return {
+        "id": task.id,
+        "project_id": task.project_id,
+        "conversation_id": task.conversation_id,
+        "instruction": task.instruction,
+        "status": task.status,
+        "plan": task.plan,
+        "result": task.result,
+        "error": task.error,
+        "requested_provider_id": task.requested_provider_id,
+        "requested_model_id": task.requested_model_id,
+        "provider_id": task.provider_id,
+        "model_id": task.model_id,
+        "input_tokens": task.input_tokens,
+        "output_tokens": task.output_tokens,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+    }
 
 
 def _conversation_json(conversation: Conversation) -> dict:
@@ -1015,7 +1095,16 @@ def _event_json(event: TaskEvent) -> dict:
 
 
 def _provider_json(provider: ProviderConfig) -> dict:
-    return {"id": provider.id, "name": provider.name, "kind": provider.kind, "model": provider.model, "base_url": provider.base_url, "enabled": provider.enabled, "is_fallback": provider.is_fallback, "has_key": bool(provider.encrypted_api_key)}
+    return {
+        "id": provider.id,
+        "name": provider.name,
+        "kind": provider.kind,
+        "model": provider.model,
+        "base_url": redact_secrets(provider.base_url),
+        "enabled": provider.enabled,
+        "is_fallback": provider.is_fallback,
+        "has_key": bool(provider.encrypted_api_key),
+    }
 
 
 def _note_json(note: ProjectNote) -> dict:
